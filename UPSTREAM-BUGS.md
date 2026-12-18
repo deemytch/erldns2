@@ -4,8 +4,10 @@ Everything below was found while merging the two servers. Nothing here has been
 reported upstream; the notes are kept so the fixes in this tree can be traced
 back to what they fix.
 
-Line numbers are from the checkouts this work started from:
-`dnsimple/erldns` at `88b2f12` and `project-fifo/dhcp` at `c8ada11`.
+Line numbers are from the checkouts this work started from: `dnsimple/erldns` at
+`88b2f12` (v12.0.1) and `project-fifo/dhcp` at `c8ada11`. This tree is now on
+erldns v13.5.3, where one of the two erldns notes no longer applies; the dhcp
+checkout has not moved.
 
 ---
 
@@ -211,7 +213,10 @@ boot file name is not unusual.
 erldns is in much better shape — it has tests, Dialyzer and a linter in CI — so
 these are two documentation and design gaps rather than a list of defects.
 
-### 1. The suspend example in `erldns_pipeline` has the wrong arity
+### 1. The suspend example in `erldns_pipeline` has the wrong arity — fixed upstream
+
+Fixed since this was written: the example reads `fun(M, _O)` as of v13, so there
+is nothing left to do here. The note is kept for the record.
 
 `src/pipes/erldns_pipeline.erl:67`, in the module documentation:
 
@@ -239,9 +244,11 @@ nothing, rather than failing — the expensive kind of documentation bug.
 again.
 
 The type is right (`pipefun() :: fun((dns:message(), opts()) -> return())`); only
-the example is wrong.
+the example was wrong.
 
 ### 2. `erldns_resolver_recursive` is a stub, and does not say so where it counts
+
+Still the case in v13.5.3.
 
 `src/pipes/erldns_resolver_recursive.erl` is nineteen lines that set `ra = false`.
 Its own moduledoc is honest about this. But it sits in the default pipeline in

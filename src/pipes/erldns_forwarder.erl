@@ -18,6 +18,7 @@ Replace the stub in the pipeline and name the resolvers in `lan.config`:
 ```erlang
 {erldns, [
     {packet_pipeline, [
+        erldns_edns,
         erldns_questions,
         erldns_query_throttle,
         erldns_packet_cache,
@@ -60,7 +61,7 @@ authoritative.
 -doc "`c:erldns_pipeline:deps/0` callback.".
 -spec deps() -> erldns_pipeline:deps().
 deps() ->
-    #{prerequisites => [erldns_questions], dependents => [erldns_resolver]}.
+    #{prerequisites => [erldns_edns, erldns_questions], dependents => [erldns_resolver]}.
 
 -doc "`c:erldns_pipeline:prepare/1` callback.".
 -spec prepare(erldns_pipeline:opts()) -> disabled | erldns_pipeline:opts().
@@ -104,7 +105,8 @@ forward(#dns_message{questions = Questions} = Msg, Opts) ->
     end.
 
 %% Keep our own id, question and EDNS record, and take the answer from upstream.
-%% Their OPT record describes their transport, not ours.
+%% Their OPT record describes their transport, not ours; ours is whatever
+%% `m:erldns_edns' left in the additional section.
 merge(#dns_message{} = Msg, #dns_message{} = Reply) ->
     Msg#dns_message{
         aa = false,

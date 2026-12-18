@@ -40,7 +40,7 @@ install_zone({Name, Records}) ->
     case erldns_zone_cache:lookup_zone(Name) of
         zone_not_found ->
             erldns_zone_cache:put_zone({Name, version(Records), Records});
-        #zone{keysets = Keysets} = Zone ->
+        #zone{keysets = Keysets, opts = ZoneOpts} = Zone ->
             Existing = erldns_zone_cache:get_zone_records(Zone),
             Taken = sets:from_list([key(R) || R <- Existing], [{version, 2}]),
             Added = [R || R <- Records, not sets:is_element(key(R), Taken)],
@@ -54,9 +54,10 @@ install_zone({Name, Records}) ->
                 ?LOG_META
             ),
             Merged = lists:usort(Existing ++ Added),
-            erldns_zone_cache:put_zone(
-                erldns_zone_codec:build_zone(Name, version(Merged), Merged, Keysets)
-            )
+            Rebuilt = erldns_zones:build_zone(Name, version(Merged), Merged, Keysets),
+            %% `build_zone/4' leaves the options at their default, so the ones the
+            %% native zone was loaded with are put back rather than dropped.
+            erldns_zone_cache:put_zone(Rebuilt#zone{opts = ZoneOpts})
     end.
 
 %% What a record occupies in the zone. Compared on split labels rather than on the

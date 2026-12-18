@@ -56,6 +56,7 @@ start_erldns(Config, File) ->
             %% Short enough that the unanswered case does not slow the suite down.
             {forwarder_timeout, 500},
             {packet_pipeline, [
+                erldns_edns,
                 erldns_questions,
                 erldns_packet_cache,
                 erldns_forwarder,

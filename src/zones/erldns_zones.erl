@@ -225,10 +225,9 @@ init(noargs) ->
     Children =
         [
             worker(erldns_zone_cache),
-            worker(erldns_zone_codec),
-            worker(erldns_lan)
             worker(erldns_zone_pipeline_worker),
-            supervisor(erldns_zone_loader_sup)
+            supervisor(erldns_zone_loader_sup),
+            worker(erldns_lan)
         ],
     {ok, {SupFlags, Children}}.
 

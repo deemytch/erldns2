@@ -3,6 +3,7 @@
 
 -behaviour(ct_suite).
 
+-include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("dns_erlang/include/dns.hrl").
 
@@ -52,7 +53,10 @@ end_per_suite(_) ->
 
 init_per_group(server, Config) ->
     File = write_lan_config(Config, "server.config", default_defaults(), ?HOSTS),
-    Zone = filename:join([code:priv_dir(erldns), "zones/example.com.json"]),
+    %% A zone with no keysets on purpose: `priv/zones/example.com.json' is signed
+    %% with an ML-DSA-44 key, which needs a `crypto' built against OpenSSL 3.5 or
+    %% newer, and this case is about the loader, not about DNSSEC.
+    Zone = filename:join([?config(data_dir, Config), "standard.json"]),
     app_helper:start_per_suite([{lan_file, File} | Config], [
         {erldns, [
             {listeners, [#{name => inet_1, port => 0, ip => "127.0.0.1"}]},
@@ -233,7 +237,7 @@ native_zone_wins_over_generated(Config) ->
         a_json(~"kept.override.lan", ~"9.9.9.1")
     ],
     ok = erpc:call(Node, erldns_zone_cache, put_zone, [
-        {~"override.lan", ~"native", decode_records(Node, Native)}
+        {~"override.lan", ~"native", decode_records(Node, ~"override.lan", Native)}
     ]),
     Lan = #{
         defaults => [{domain, "override.lan"}, {network, "192.168.9.0/24"}],
@@ -301,8 +305,8 @@ query(Config, Name, Type) ->
         gen_udp:close(Socket)
     end.
 
-decode_records(Node, Json) ->
-    [erpc:call(Node, erldns_zone_codec, decode_record, [R]) || R <- Json].
+decode_records(Node, Zone, Json) ->
+    erpc:call(Node, erldns_zones, decode_records, [Json, #{zone_name => Zone}]).
 
 a_json(Name, Ip) ->
     #{~"name" => Name, ~"type" => ~"A", ~"ttl" => 100, ~"data" => #{~"ip" => Ip}}.

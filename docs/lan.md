@@ -182,6 +182,7 @@ retry when the answer is truncated. Put it in the pipeline in place of the stub:
 
 ```erlang
 {packet_pipeline, [
+    erldns_edns,
     erldns_questions,
     erldns_query_throttle,
     erldns_packet_cache,

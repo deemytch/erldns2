@@ -40,6 +40,15 @@ cases, you'll need to: configure it, and load zones.
 
 Zones are loaded from JSON files in the `priv/zones/` directory. The path is configured in `erldns.config` using the `zones.path` setting. For more details about zone file format and configuration, see [`priv/zones/ZONES`](priv/zones/ZONES.md).
 
+### Local networks
+
+For a local network there is a shorter way. A list of `{Name, Ip, Mac}` tuples
+plus a block of defaults, read at run time, expands into the forward zone, the
+reverse zones and the static DHCP bindings for the same machines, and the server
+then also answers DHCP and forwards the queries it is not authoritative for. See
+[`docs/lan`](docs/lan.md). Zones written out in full are loaded first and always
+win, so the two forms can be mixed.
+
 ### Configuration
 
 An example configuration file can be found in `erldns.example.config`. For more details, see the

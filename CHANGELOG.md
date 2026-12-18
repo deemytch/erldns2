@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## main
 
+### Added
+
+- A short configuration format for local networks: a `{defaults, ...}` block and
+  a list of `{Name, Ip, Mac}` tuples, read at run time, from which the forward
+  zone and the reverse zones are generated. Zones from the `zones` configuration
+  are loaded first and take precedence where the two describe the same record.
+  See `docs/lan.md`.
+- `erldns_dhcp`, a DHCP service for that same network, serving static bindings by
+  hardware address and an optional pool. Started only when the LAN configuration
+  asks for it. The packet codec is derived from
+  [project-fifo/dhcp](https://github.com/project-fifo/dhcp).
+- `erldns_forwarder`, a pipe that answers queries outside the local zones by
+  forwarding them to upstream resolvers, in place of the
+  `erldns_resolver_recursive` stub.
+
 ## v12.0.1
 
 ### Fixed

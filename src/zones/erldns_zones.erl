@@ -95,11 +95,15 @@ start_link() ->
 -spec init(noargs) -> {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
 init(noargs) ->
     SupFlags = #{strategy => rest_for_one, intensity => 1, period => 5},
+    %% `erldns_lan' comes last on purpose: the zones written out in full are
+    %% loaded first, and the ones derived from the short LAN configuration only
+    %% fill in what they did not already cover.
     Children =
         [
             worker(erldns_zone_cache),
             worker(erldns_zone_codec),
-            supervisor(erldns_zone_loader_sup)
+            supervisor(erldns_zone_loader_sup),
+            worker(erldns_lan)
         ],
     {ok, {SupFlags, Children}}.
 

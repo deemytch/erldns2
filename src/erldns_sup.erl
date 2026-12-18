@@ -66,6 +66,7 @@ init(_Args) ->
     Children =
         [
             supervisor(erldns_zones),
+            supervisor(erldns_dhcp),
             supervisor(erldns_pipeline)
             | listener_children(application:get_env(erldns, autostart_listeners, true))
         ],

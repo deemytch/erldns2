@@ -24,7 +24,8 @@ all() ->
         stats,
         autostart_listeners_gates_init,
         autostart_listeners_started_on_request,
-        listeners_stopped_on_request
+        listeners_stopped_on_request,
+        suspended_queries_stopped_with_listeners
     ].
 
 -spec groups() -> [ct_suite:ct_group_def()].
@@ -41,6 +42,7 @@ groups() ->
             tcp_max_connections_configuration,
             tls_opts_configuration,
             udp_opts_configuration,
+            min_heap_size_configuration,
             standard_transport_creates_both,
             codel
         ]},
@@ -55,8 +57,8 @@ groups() ->
             udp_notimp_raises_error_returns_notimp,
             udp_not_a_question_raises_error_returns_nothing
         ]},
-        {tcp, [parallel], tcp_tls_tests()},
-        {tls, [parallel], tcp_tls_tests()}
+        {tcp, [parallel], [reset_before_init | tcp_tls_tests()]},
+        {tls, [parallel], [handshake_aborted | tcp_tls_tests()]}
     ].
 
 tcp_tls_tests() ->
@@ -73,6 +75,7 @@ tcp_tls_tests() ->
         load_shedding_max_number_of_connections,
         packet_arrives_in_pieces,
         pipelining_requests,
+        answer_over_64k_is_truncated,
         max_workers_send_one_by_one,
         max_workers_single_send,
         max_workers_fragmented
@@ -184,6 +187,43 @@ listeners_stopped_on_request(Config) ->
     ?assertMatch({ok, _}, erpc:call(Node, erldns, start_listeners, [])),
     ?assert(is_pid(erpc:call(Node, erlang, whereis, [erldns_listeners]))),
     app_helper:stop(Config1).
+
+suspended_queries_stopped_with_listeners(Config) ->
+    % A query suspended in the async pool must not outlive stop_listeners/0, or it would keep
+    % running against the resources the embedding application tears down next.
+    AppConfig = [
+        {erldns, [
+            {listeners, [#{name => ?FUNCTION_NAME, transport => udp, port => 0}]},
+            {packet_pipeline, [blocking_suspend_pipe(self())]}
+        ]}
+    ],
+    Config1 = app_helper:start_per_testcase(Config, AppConfig),
+    Node = app_helper:get_node(Config1),
+    Port = app_helper:get_configured_port(Config1, ?FUNCTION_NAME, udp),
+    {ok, Socket} = gen_udp:open(0, [binary, {active, false}]),
+    ok = gen_udp:send(Socket, {127, 0, 0, 1}, Port, packet()),
+    AsyncWorker =
+        receive
+            {suspended, Pid} -> Pid
+        after 5000 -> ct:fail(query_not_suspended)
+        end,
+    Ref = monitor(process, AsyncWorker),
+    ?assertEqual(ok, erpc:call(Node, erldns, stop_listeners, [])),
+    receive
+        {'DOWN', Ref, process, AsyncWorker, _} -> ok
+    after 1000 -> ct:fail(suspended_query_outlived_listeners)
+    end,
+    gen_udp:close(Socket),
+    app_helper:stop(Config1).
+
+blocking_suspend_pipe(TestPid) ->
+    fun(Msg, Opts) ->
+        AsyncFun = fun(_, _) ->
+            TestPid ! {suspended, self()},
+            timer:sleep(infinity)
+        end,
+        {suspend, Msg, Opts, AsyncFun}
+    end.
 
 port_must_be_inet_port(_) ->
     application:set_env(erldns, listeners, [#{name => ?FUNCTION_NAME, port => bad_port}]),
@@ -341,6 +381,40 @@ udp_opts_configuration(_) ->
     ]),
     ?assertMatch({ok, _}, erldns_listeners:start_link()),
     gen_server:stop(erldns_listeners).
+
+min_heap_size_configuration(_) ->
+    %% 4185 words is a heap size the VM has, so it is not rounded up
+    application:set_env(erldns, listeners, [
+        #{name => ?FUNCTION_NAME, transport => udp, port => 0, opts => #{min_heap_size => 4185}}
+    ]),
+    ?assertMatch({ok, _}, erldns_listeners:start_link()),
+    Pool = list_to_atom(atom_to_list(?FUNCTION_NAME) ++ "_erldns_proto_udp"),
+    [?assertEqual(4185, min_heap_size(whereis(Worker))) || Worker <- wpool:get_workers(Pool)],
+    gen_server:stop(erldns_listeners),
+    %% TCP and TLS connections pass it on to the process each request gets
+    TcpSpecs = erldns_proto_tcp_config:tcp_child_spec(?FUNCTION_NAME, 1, [], #{
+        min_heap_size => 4185
+    }),
+    [
+        ?assertMatch(#{min_heap_size := 4185}, lists:last(Args))
+     || #{start := {_, _, Args}} <- TcpSpecs
+    ],
+    [
+        begin
+            application:set_env(erldns, listeners, [
+                #{name => ?FUNCTION_NAME, transport => T, port => 0, opts => #{min_heap_size => V}}
+            ]),
+            ?assertMatch(
+                {error, {{invalid_option, min_heap_size, V}, _}},
+                erldns_listeners:start_link()
+            )
+        end
+     || T <- [udp, tcp], V <- [0, bad]
+    ].
+
+min_heap_size(Pid) ->
+    {garbage_collection, GC} = erlang:process_info(Pid, garbage_collection),
+    proplists:get_value(min_heap_size, GC).
 
 standard_transport_creates_both(Config) ->
     % Test that standard transport creates both UDP and TCP listeners
@@ -677,7 +751,9 @@ udp_trailing_garbage_raises_error_returns_correct_answer(Config) ->
     {ok, Socket} = gen_udp:open(0, [binary, {active, false}]),
     Response = request_response(udp, Socket, PacketWithGarbage, Port),
     ?assertMatch(#dns_message{}, Response),
-    assert_telemetry_event(error).
+    ?assertMatch(
+        {error, _, #{transport := udp, reason := trailing_garbage}}, assert_telemetry_event(error)
+    ).
 
 udp_notimp_raises_error_returns_notimp(Config) ->
     Packet = packet_notimp(),
@@ -685,14 +761,16 @@ udp_notimp_raises_error_returns_notimp(Config) ->
     {ok, Socket} = gen_udp:open(0, [binary, {active, false}]),
     Response = request_response(udp, Socket, Packet, Port),
     ?assertMatch(#dns_message{rc = ?DNS_RCODE_NOTIMP}, Response),
-    assert_telemetry_event(error).
+    ?assertMatch({error, _, #{transport := udp, reason := notimp}}, assert_telemetry_event(error)).
 
 udp_not_a_question_raises_error_returns_nothing(Config) ->
     Packet = packet_not_a_question(),
     #{port := Port} = prepare_test(Config, ?FUNCTION_NAME, udp, error, [fun bad_record/2]),
     {ok, Socket} = gen_udp:open(0, [binary, {active, false}]),
+    ok = capture_transport_errors(?FUNCTION_NAME),
     ok = gen_udp:send(Socket, {127, 0, 0, 1}, Port, Packet),
-    assert_telemetry_event(error),
+    ?assertMatch({error, _, #{transport := udp, reason := formerr}}, assert_telemetry_event(error)),
+    assert_logged_at(warning, formerr),
     {error, timeout} = recv_data(udp, Socket, 65535, 100).
 
 tcp_not_a_question_raises_error_returns_nothing(Config) ->
@@ -701,8 +779,10 @@ tcp_not_a_question_raises_error_returns_nothing(Config) ->
     CustomOpts = #{idle_timeout_ms => 100},
     #{port := Port} = prepare_test(Config, ?FUNCTION_NAME, Transport, error, [], CustomOpts),
     Socket1 = connect_socket(Transport, {127, 0, 0, 1}, Port),
+    ok = capture_transport_errors(?FUNCTION_NAME),
     send_data(Transport, Socket1, [<<(byte_size(Packet)):16>>, Packet]),
-    assert_telemetry_event(error),
+    ?assertMatch({error, _, #{transport := tcp, reason := formerr}}, assert_telemetry_event(error)),
+    assert_logged_at(warning, formerr),
     {error, _} = recv_data(Transport, Socket1, 0, 100).
 
 tcp_ignore_bad_packet(Config) ->
@@ -711,7 +791,7 @@ tcp_ignore_bad_packet(Config) ->
     Socket1 = connect_socket(Transport, {127, 0, 0, 1}, Port),
     Payload = [<<50:16>>, <<256:400>>],
     send_data(Transport, Socket1, Payload),
-    assert_telemetry_event(error),
+    ?assertMatch({error, _, #{transport := tcp}}, assert_telemetry_event(error)),
     {error, _} = recv_data(Transport, Socket1, 0, 100).
 
 tcp_notimp_raises_error_returns_notimp(Config) ->
@@ -721,7 +801,7 @@ tcp_notimp_raises_error_returns_notimp(Config) ->
     Socket = connect_socket(Transport, {127, 0, 0, 1}, Port),
     Response = request_response(Transport, Socket, Packet, Port),
     ?assertMatch(#dns_message{rc = ?DNS_RCODE_NOTIMP}, Response),
-    assert_telemetry_event(error).
+    ?assertMatch({error, _, #{transport := tcp, reason := notimp}}, assert_telemetry_event(error)).
 
 %% Test that TCP/TLS listener handles pipeline halt correctly with RFC7766.
 %% When the pipeline returns 'halt', the request is not processed but the
@@ -776,6 +856,43 @@ normal_client_close_no_init_error(Config) ->
     #{port := Port} = prepare_test(Config, ?FUNCTION_NAME, Transport, error, []),
     Socket = connect_socket(Transport, {127, 0, 0, 1}, Port),
     close_socket(Transport, Socket),
+    assert_no_telemetry_event().
+
+%% The handshake is handed over by hand, to have the peer gone by the time init runs.
+reset_before_init(_Config) ->
+    ok = telemetry:attach(
+        ?FUNCTION_NAME, [erldns, request, error], fun telemetry_handler/4, self()
+    ),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(Listen),
+    Client = connect_socket(tcp, {127, 0, 0, 1}, Port),
+    {ok, Socket} = gen_tcp:accept(Listen),
+    ok = inet:setopts(Client, [{linger, {true, 0}}]),
+    close_socket(tcp, Client),
+    wait_for_reset(Socket),
+    Opts = #{
+        max_concurrent_queries => 1,
+        ingress_request_timeout => 1000,
+        idle_timeout_ms => 1000,
+        request_timeout_ms => 1000,
+        min_heap_size => 650
+    },
+    Ref = make_ref(),
+    {ok, Pid} = erldns_proto_tcp:start_link(Ref, ranch_tcp, Opts),
+    MRef = monitor(process, Pid),
+    ok = gen_tcp:controlling_process(Socket, Pid),
+    Pid ! {handshake, Ref, ranch_tcp, Socket, 1000},
+    receive
+        {'DOWN', MRef, process, Pid, Reason} -> ?assertEqual(normal, Reason)
+    end,
+    assert_no_telemetry_event(),
+    telemetry:detach(?FUNCTION_NAME),
+    gen_tcp:close(Listen).
+
+handshake_aborted(Config) ->
+    #{port := Port} = prepare_test(Config, ?FUNCTION_NAME, tls, error, []),
+    Socket = connect_socket(tcp, {127, 0, 0, 1}, Port),
+    close_socket(tcp, Socket),
     assert_no_telemetry_event().
 
 %% Test that TCP/TLS listener handles ingress timeouts correctly.
@@ -864,6 +981,24 @@ pipelining_requests(Config) ->
     Responses = receive_streamed_responses(Socket, Transport, 5, 5000, <<>>),
     ?assertEqual(5, length(Responses), Responses),
     [?assertMatch(#dns_message{}, R, R) || R <- Responses].
+
+%% An answer over 65535 bytes, the most the 16-bit length prefix holds, comes back truncated.
+answer_over_64k_is_truncated(Config) ->
+    Packet = packet(),
+    Transport = proplists:get_value(transport, Config),
+    #{port := Port} = prepare_test(Config, ?FUNCTION_NAME, Transport, timeout, [fun huge_answer/2]),
+    Socket = connect_socket(Transport, {127, 0, 0, 1}, Port),
+    [send_data(Transport, Socket, [<<(byte_size(Packet)):16>>, Packet]) || _ <- lists:seq(1, 2)],
+    Responses = receive_streamed_responses(Socket, Transport, 2, 5000, <<>>),
+    %% The RRset doesn't fit whole, so it's left out (RFC 2181 §9)
+    ?assertMatch(
+        [
+            #dns_message{tc = true, qc = 1, anc = 0, answers = []},
+            #dns_message{tc = true, qc = 1, anc = 0, answers = []}
+        ],
+        Responses
+    ),
+    close_socket(Transport, Socket).
 
 %% Test that max_concurrent_queries limit queues requests instead of dropping them.
 %% They are processed as workers become available, not dropped.
@@ -1108,6 +1243,15 @@ request_response(Transport, Socket, Packet, _) when Transport =:= tcp; Transport
     ?assertMatch(#dns_message{}, Response),
     Response.
 
+wait_for_reset(Socket) ->
+    case inet:peername(Socket) of
+        {ok, _} ->
+            ct:sleep(10),
+            wait_for_reset(Socket);
+        {error, _} ->
+            ok
+    end.
+
 telemetry_handler(EventName, Measurements, Metadata, Pid) ->
     ct:pal("EventName ~p~n", [EventName]),
     Pid ! {EventName, Measurements, Metadata}.
@@ -1122,10 +1266,29 @@ assert_telemetry_event(Type) ->
 
 assert_no_telemetry_event() ->
     receive
-        {[erldns, pipeline, Name], _, _} ->
-            ct:fail("Telemetry event triggered: ~p", [Name])
+        {[erldns, request, Type], _, Metadata} ->
+            ct:fail("Telemetry event triggered: ~p ~p", [Type, Metadata])
     after 500 ->
         ok
+    end.
+
+%% Forward the `transport_error' reports of the case's peer to this process, with their level.
+capture_transport_errors(Case) ->
+    erpc:call(get(node), logger, add_handler, [Case, ?MODULE, #{config => #{pid => self()}}]).
+
+%% `logger_handler' callback for `capture_transport_errors/1'.
+log(#{level := Level, msg := {report, #{what := transport_error} = Report}}, #{config := Config}) ->
+    #{pid := Pid} = Config,
+    Pid ! {transport_error, Level, Report},
+    ok;
+log(_, _) ->
+    ok.
+
+assert_logged_at(Level, Reason) ->
+    receive
+        {transport_error, Logged, #{reason := Reason}} -> ?assertEqual(Level, Logged)
+    after 5000 ->
+        ct:fail("No transport_error logged for ~p", [Reason])
     end.
 
 pause_pipe(A, _) ->
@@ -1149,6 +1312,12 @@ halting_pipe(_, _) ->
 
 bad_record(A, _) ->
     A#dns_message{authority = [#dns_query{}]}.
+
+%% 300 TXT records of 268 bytes each: about 80 KB encoded.
+huge_answer(A, _) ->
+    Txt = #dns_rrdata_txt{txt = [binary:copy(~"a", 255)]},
+    RR = #dns_rr{name = ~"example.com", type = ?DNS_TYPE_TXT, ttl = 60, data = Txt},
+    A#dns_message{qr = true, aa = true, anc = 300, answers = lists:duplicate(300, RR)}.
 
 bombard_udp_fun(Port) ->
     Packet = packet(),

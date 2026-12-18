@@ -6,6 +6,9 @@
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("dns_erlang/include/dns.hrl").
 -include_lib("erldns/include/erldns.hrl").
+-include_lib("public_key/include/public_key.hrl").
+
+-define(SAMPLE_PIPELINE, [erldns_zone_context, erldns_zone_standard, sample_custom_zone_pipe]).
 
 -spec all() -> [ct_suite:ct_test_def()].
 all() ->
@@ -38,6 +41,7 @@ groups() ->
             load_zonefile_format_auto,
             load_zonefile_rfc3597,
             load_zonefile_with_custom_decoder,
+            load_zonefile_drops_duplicate_records,
             load_zonefile_with_dnssec,
             empty_directory,
             zonefile_format_directory,
@@ -79,7 +83,7 @@ groups() ->
             json_record_svcb_ech_param,
             json_record_svcb_ipv4hint_binary,
             json_record_svcb_ipv6hint_binary,
-            json_record_svcb_no_default_alpn_atom,
+            json_record_svcb_no_default_alpn_without_alpn,
             json_record_svcb_ipv4hint_invalid,
             json_record_svcb_ipv6hint_invalid,
             json_record_svcb_keynnnn_format,
@@ -88,7 +92,14 @@ groups() ->
             json_record_numeric_type,
             json_record_unknown_type_reaches_custom_decoders,
             json_record_without_type_name_reaches_custom_decoders,
+            zone_pipeline_rejects_bad_pipes,
+            zone_pipeline_leaves_out_disabled_pipes,
+            zone_pipeline_checks_deps,
+            zone_pipeline_pipe_returns,
+            zone_record_pipes_run_first,
+            decode_records_of_a_partial_zone,
             encode_meta_to_json,
+            encode_record_names_end_with_one_dot,
             encode_decode_svcb,
             encode_decode_https,
             encode_decode_openpgpkey,
@@ -101,14 +112,27 @@ groups() ->
             encode_decode_dsync,
             encode_decode_zonemd,
             parse_json_keys_unsorted_proplists_time_unit,
-            parse_json_keys_unsorted_proplists
+            parse_json_keys_unsorted_proplists,
+            rsa_keys_sign_as_before,
+            parse_keysets_names_missing_keys,
+            keys_stay_out_of_parse_errors,
+            mldsa44_keys
         ]},
         {codec_sequential, [], [
             custom_decode,
             encode_meta_to_json_dnssec,
             json_record_context_filtered,
-            bad_custom_codecs_module_does_not_exist,
-            bad_custom_codecs_module_does_not_export_callbacks
+            zone_context_filters_json_records,
+            zone_pipeline_kept_by_worker,
+            zone_pipeline_without_worker,
+            context_options_read_when_worker_starts,
+            zone_pipeline_opts,
+            zone_pipeline_from_config,
+            zone_pipeline_bad_config,
+            zone_pipes_see_zone_file_records,
+            zone_pipe_encodes_its_records,
+            zone_pipes_see_the_callers_opts,
+            zone_pipes_hand_back_their_opts
         ]},
         {cache, [], [
             cache_coverage,
@@ -148,7 +172,11 @@ groups() ->
             rrset_sync_counter_dname_and_trailing_dot_same_key,
             delete_zone_cleans_sync_counters,
             put_zone_keeps_sync_counters,
+            rrset_changes_keep_zone_opts,
+            put_rrset_sync_counter_lowers_it,
+            put_rrset_sync_counter_same_key_however_spelled,
             put_zone_never_hides_names_it_keeps,
+            generations_rise_per_zone_and_spread_zones,
             staged_zone_goes_live_on_commit,
             discard_zone_spares_a_published_zone,
             replaced_zone_outlives_a_late_settle,
@@ -156,7 +184,22 @@ groups() ->
             staged_zone_outlives_a_hand_off_while_its_owner_lives,
             staging_that_fails_leaves_nothing_behind,
             replaced_zone_is_dropped_after_the_grace_period,
-            lookups_match_the_select_reference
+            dropped_generations_are_reported,
+            drop_event_is_emitted_one_time,
+            drop_event_is_emitted_one_time_after_a_write,
+            drop_event_outlives_an_early_settle,
+            put_zone_rrsets_writes_them_at_once,
+            put_zone_rrsets_signs_after_delegation_removal,
+            put_zone_rrsets_leaves_glue_unsigned,
+            put_zone_rrsets_replaces_one_rrset_with_another,
+            put_zone_rrsets_failure_changes_nothing,
+            put_zone_rrsets_failure_of_one_rrset_changes_nothing,
+            out_of_zone_records_are_ignored,
+            out_of_zone_records_are_left_unsigned,
+            out_of_zone_rrsets_are_ignored,
+            lookups_match_the_select_reference,
+            %% This test is the last one: a failure stops the cache, and the zones are lost
+            header_without_labels_spares_the_cache
         ]}
     ].
 
@@ -198,31 +241,24 @@ end_per_group(codec, Config) ->
 end_per_group(_, _Config) ->
     application:unset_env(erldns, zones).
 
--spec init_per_testcase(ct_suite:ct_testcase(), ct_suite:ct_config()) -> ct_suite:ct_config().
+-spec init_per_testcase(ct_suite:ct_testcase(), ct_suite:ct_config()) ->
+    ct_suite:ct_config() | {skip, string()}.
+init_per_testcase(mldsa44_keys, Config) ->
+    case lists:member(mldsa44, crypto:supports(public_keys)) of
+        true -> Config;
+        false -> {skip, "crypto has no ML-DSA-44: OTP 28.1+ on OpenSSL 3.5+"}
+    end;
 init_per_testcase(_, Config) ->
     Config.
 
 -spec end_per_testcase(ct_suite:ct_testcase(), ct_suite:ct_config()) -> term().
-end_per_testcase(_, _) ->
+end_per_testcase(TestCase, _) ->
+    _ = logger:remove_handler(TestCase),
     application:unset_env(erldns, zones).
 
 %% Tests
-bad_custom_codecs_module_does_not_exist(_) ->
-    erlang:process_flag(trap_exit, true),
-    application:set_env(erldns, zones, #{codecs => [this_module_does_not_exist]}),
-    ?assertMatch({error, {{badcodec, {module, _}}, _}}, erldns_zone_codec:start_link()).
-
-bad_custom_codecs_module_does_not_export_callbacks(_) ->
-    erlang:process_flag(trap_exit, true),
-    application:set_env(erldns, zones, #{codecs => [?MODULE]}),
-    ?assertMatch(
-        {error, {{badcodec, {module_does_not_export_call, ?MODULE}}, _}},
-        erldns_zone_codec:start_link()
-    ).
-
 custom_decode(_) ->
-    application:set_env(erldns, zones, #{codecs => [sample_custom_zone_codec]}),
-    {ok, _} = erldns_zone_codec:start_link(),
+    start_pipeline_worker(#{pipeline => ?SAMPLE_PIPELINE}),
     Input = #{
         ~"name" => ~"example.com",
         ~"records" => [
@@ -235,20 +271,15 @@ custom_decode(_) ->
             }
         ]
     },
-    Zone = erldns_zone_codec:decode(Input),
-    ?assertMatch(#zone{records = [_]}, Zone),
-    #zone{records = [Record]} = Zone,
-    ?assertEqual(~"example.com", Record#dns_rr.name),
-    ?assertEqual(40000, Record#dns_rr.type),
-    ?assertEqual(60, Record#dns_rr.ttl),
-    ?assertEqual(~"example.net", Record#dns_rr.data),
-    ?assertEqual(not_implemented, sample_custom_zone_codec:decode(#{})).
+    Sample = #dns_rr{name = ~"example.com", type = 40000, ttl = 60, data = ~"example.net"},
+    ?assertMatch(#zone{records = [Sample]}, erldns_zones:decode(Input)),
+    stop_pipeline_worker().
 
 encode_meta_to_json(_) ->
     ZoneName = unique_name(?FUNCTION_NAME),
-    Z = erldns_zone_codec:build_zone(ZoneName, ~"", [], []),
+    Z = erldns_zones:build_zone(ZoneName, ~"", [], []),
     erldns_zone_cache:put_zone(Z),
-    Data = erldns_zone_codec:encode(Z, #{mode => zone_meta_to_json}),
+    Data = erldns_zones:encode(Z, #{mode => zone_meta_to_json}),
     JSON = iolist_to_binary(json:encode(Data)),
     ?assert(is_binary(JSON)),
     Decoded = json:decode(JSON),
@@ -265,24 +296,44 @@ encode_meta_to_json(_) ->
         Decoded
     ).
 
+%% A record's name has one final dot, whether the zone gave it with one or without
+encode_record_names_end_with_one_dot(_) ->
+    ZoneName = ~"trailing-dot.example",
+    Names = [
+        ~"www.trailing-dot.example", ~"api.trailing-dot.example.", ~"a\\.b.trailing-dot.example"
+    ],
+    Records = [soa_rr(ZoneName) | [a_rr(Name, {192, 0, 2, 1}) || Name <- Names]],
+    Z = erldns_zones:build_zone(ZoneName, ~"", Records, []),
+    erldns_zone_cache:put_zone(Z),
+    Encoded = erldns_zones:encode(cached(Z), #{mode => zone_records_to_json}),
+    ?assertEqual(
+        [
+            ~"a\\.b.trailing-dot.example.",
+            ~"api.trailing-dot.example.",
+            ~"trailing-dot.example.",
+            ~"www.trailing-dot.example."
+        ],
+        lists:sort([Name || #{~"name" := Name} <- Encoded])
+    ).
+
 encode_meta_to_json_dnssec(Config) ->
     DataDir = proplists:get_value(data_dir, Config),
     Path = filename:join(DataDir, "dnssec-zone.json"),
-    application:set_env(erldns, zones, #{path => Path, codecs => [sample_custom_zone_codec]}),
+    application:set_env(erldns, zones, #{path => Path, pipeline => ?SAMPLE_PIPELINE}),
     {ok, _} = erldns_zones:start_link(),
     LoadConfig = #{path => Path},
     ?assertMatch(1, erldns_zone_loader:load_zones(LoadConfig)),
     ZoneName = ~"example-dnssec.com",
     RecordName = ~"example-dnssec.com",
     Records = erldns_zone_cache:get_zone_records(ZoneName),
-    Z = erldns_zone_codec:build_zone(ZoneName, ~"", Records, []),
-    Data = erldns_zone_codec:encode(cached(Z), #{mode => {zone_records_to_json, RecordName}}),
+    Z = erldns_zones:build_zone(ZoneName, ~"", Records, []),
+    Data = erldns_zones:encode(cached(Z), #{mode => {zone_records_to_json, RecordName}}),
     JSON = iolist_to_binary(json:encode(Data)),
     ?assert(is_binary(JSON)),
     ?assertMatch(L when 8 =:= length(L), json:decode(JSON)).
 
 json_to_erlang(_) ->
-    R = erldns_zone_decoder:decode(json:decode(input()), []),
+    R = erldns_zones:decode(json:decode(input())),
     ?assertMatch(#zone{}, R).
 
 json_to_erlang_txt_spf_records(_) ->
@@ -305,7 +356,7 @@ json_to_erlang_txt_spf_records(_) ->
     }
     """,
     Json = json:decode(I),
-    R = erldns_zone_decoder:decode(Json, []),
+    R = erldns_zones:decode(Json),
     Expected = [
         #dns_rr{
             name = ~"example.com",
@@ -328,16 +379,16 @@ json_to_erlang_txt_spf_records(_) ->
 json_to_erlang_ensure_sorting_and_defaults(_) ->
     ?assertMatch(
         #zone{name = ~"foo.org", version = <<>>, records = [], keysets = []},
-        erldns_zone_decoder:decode(#{~"name" => ~"foo.org", ~"records" => []}, [])
+        erldns_zones:decode(#{~"name" => ~"foo.org", ~"records" => []})
     ).
 
 json_record_to_erlang(_) ->
-    ?assertEqual(not_implemented, erldns_zone_decoder:json_record_to_erlang(#{})),
+    ?assertEqual(not_implemented, erldns_zone_standard:json_record_to_erlang(#{})),
     Name = ~"example.com",
     Data = #{
         ~"name" => Name, ~"type" => ~"SOA", ~"ttl" => 3600, ~"data" => null, ~"context" => null
     },
-    ?assertEqual(not_implemented, erldns_zone_decoder:json_record_to_erlang(Data)).
+    ?assertEqual(not_implemented, erldns_zone_standard:json_record_to_erlang(Data)).
 
 json_record_soa_to_erlang(_) ->
     Name = ~"example.com",
@@ -357,7 +408,7 @@ json_record_soa_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SOA",
             ~"ttl" => 3600,
@@ -383,7 +434,7 @@ json_record_ns_to_erlang(_) ->
             data = #dns_rrdata_ns{dname = ~"ns1.example.com"},
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"NS",
             ~"ttl" => 3600,
@@ -401,7 +452,7 @@ json_record_a_to_erlang(_) ->
             data = #dns_rrdata_a{ip = {1, 2, 3, 4}},
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"A",
             ~"ttl" => 3600,
@@ -419,7 +470,7 @@ json_record_aaaa_to_erlang(_) ->
             data = #dns_rrdata_aaaa{ip = {0, 0, 0, 0, 0, 0, 0, 1}},
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"AAAA",
             ~"ttl" => 3600,
@@ -445,7 +496,7 @@ json_record_cds_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"CDS",
             ~"ttl" => 3600,
@@ -477,7 +528,7 @@ json_record_tlsa_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"TLSA",
             ~"ttl" => 3600,
@@ -543,21 +594,30 @@ parse_json_keys_unsorted_proplists_time_unit(_) ->
     ).
 
 parse_json_keys_unsorted_proplists(_) ->
-    ?assertEqual(
+    Bytes = fun binary:encode_unsigned/1,
+    KskE = Bytes(1025),
+    KskN = Bytes(
+        117942195211355436516708579275854541924575773884167758398377054474457061084450782563901956510831117716183526402173215071572529228555976594387632086643427143744605045813923857147839015187463121492324352653506190767692034127161982651669657643423469824721891177589201529187860925827553628207715191151413138514807
+    ),
+    KskD = Bytes(
+        105745246243156727959858716443424706369448913365414799968886354206854672328400262610952095642393948469436742208387497220268443279066285356333886719634448317208189715942402022382731037836531762881862458283240610274107136766709456566004076449761688996028612988763775001691587086168632010166111722279727494037097
+    ),
+    ZskE = Bytes(513),
+    ZskN = Bytes(
+        9170529505818457214552347052832728824507861128011245996056627438339703762731346681703094163316286362641501571794424157931806097889892946273849538579240359
+    ),
+    ZskD = Bytes(
+        5130491166023191463112131781994138738077497356216817935415696052248528225933414267440640871636073852185344964288812312263453467652493907737029964715172561
+    ),
+    %% An RSA key is its exponent, modulus and private exponent, then the CRT's
+    %% numbers, all as bytes
+    ?assertMatch(
         [
             #keyset{
-                key_signing_key = [
-                    1025,
-                    117942195211355436516708579275854541924575773884167758398377054474457061084450782563901956510831117716183526402173215071572529228555976594387632086643427143744605045813923857147839015187463121492324352653506190767692034127161982651669657643423469824721891177589201529187860925827553628207715191151413138514807,
-                    105745246243156727959858716443424706369448913365414799968886354206854672328400262610952095642393948469436742208387497220268443279066285356333886719634448317208189715942402022382731037836531762881862458283240610274107136766709456566004076449761688996028612988763775001691587086168632010166111722279727494037097
-                ],
+                key_signing_key = [KskE, KskN, KskD, _, _, _, _, _],
                 key_signing_key_tag = 37440,
                 key_signing_alg = 8,
-                zone_signing_key = [
-                    513,
-                    9170529505818457214552347052832728824507861128011245996056627438339703762731346681703094163316286362641501571794424157931806097889892946273849538579240359,
-                    5130491166023191463112131781994138738077497356216817935415696052248528225933414267440640871636073852185344964288812312263453467652493907737029964715172561
-                ],
+                zone_signing_key = [ZskE, ZskN, ZskD, _, _, _, _, _],
                 zone_signing_key_tag = 49016,
                 zone_signing_alg = 8,
                 inception = 1479123418,
@@ -578,6 +638,129 @@ parse_json_keys_unsorted_proplists(_) ->
         ])
     ).
 
+%% RSA PKCS #1 v1.5 signatures are deterministic, so a key with the CRT's numbers,
+%% as bytes, signs to the same bytes as its exponent, modulus and private exponent
+%% as integers, as parse_keysets/1 gave them before
+rsa_keys_sign_as_before(_) ->
+    [#keyset{key_signing_key = Ksk, zone_signing_key = Zsk}] =
+        erldns_zone_decoder:parse_keysets([
+            #{
+                ~"ksk" => ksk_private_key(),
+                ~"ksk_alg" => 8,
+                ~"ksk_keytag" => 37440,
+                ~"zsk" => zsk_private_key(),
+                ~"zsk_alg" => 8,
+                ~"zsk_keytag" => 49016,
+                ~"inception" => ~"2016-11-14T11:36:58Z",
+                ~"until" => ~"2017-02-12T11:36:58Z"
+            }
+        ]),
+    RR = #dns_rr{
+        name = ~"www.example.com",
+        type = ?DNS_TYPE_A,
+        ttl = 3600,
+        data = #dns_rrdata_a{ip = {192, 0, 2, 1}}
+    },
+    Opts = #{inception => 1479123418, expiration => 1486899418},
+    [
+        begin
+            ?assert(lists:all(fun is_binary/1, Key)),
+            %% In the order crypto takes them: E1 = D mod (P1 - 1),
+            %% E2 = D mod (P2 - 1) and C = 1 / P2 mod P1. In another order, OpenSSL
+            %% still signs the same, without the CRT and so more slowly
+            [_, _, KeyD, P1, P2, E1, E2, C] = [binary:decode_unsigned(B) || B <- Key],
+            ?assertEqual(E1, KeyD rem (P1 - 1)),
+            ?assertEqual(E2, KeyD rem (P2 - 1)),
+            ?assertEqual(1, C * P2 rem P1),
+            #'RSAPrivateKey'{publicExponent = E, modulus = N, privateExponent = D} =
+                public_key:pem_entry_decode(hd(public_key:pem_decode(Pem))),
+            WithoutCrt = [binary:encode_unsigned(Number) || Number <- [E, N, D]],
+            ?assertEqual(
+                dns_sec:sign_rr([RR], ~"example.com", 1, 8, WithoutCrt, Opts),
+                dns_sec:sign_rr([RR], ~"example.com", 1, 8, Key, Opts)
+            )
+        end
+     || {Key, Pem} <- [{Ksk, ksk_private_key()}, {Zsk, zsk_private_key()}]
+    ].
+
+%% The error names the missing keys, and neither it nor its stacktrace holds the private keys
+parse_keysets_names_missing_keys(_) ->
+    Incomplete = #{~"ksk" => ksk_private_key(), ~"ksk_alg" => 8, ~"zsk" => zsk_private_key()},
+    Missing = [~"ksk_keytag", ~"zsk_keytag", ~"zsk_alg", ~"inception", ~"until"],
+    Secrets = [ksk_private_key(), zsk_private_key()],
+    Parse = fun() -> erldns_zone_decoder:parse_keysets([Incomplete]) end,
+    ?assertEqual({invalid_keyset, Missing}, raised_without(Secrets, Parse)),
+    ?assertError(invalid_keyset, erldns_zone_decoder:parse_keysets([ksk_private_key()])).
+
+%% A key or zone that can't be used fails without the private keys in the error or its stacktrace
+keys_stay_out_of_parse_errors(_) ->
+    P521 = public_key:generate_key({namedCurve, secp521r1}),
+    #'ECPrivateKey'{privateKey = P521Bytes} = P521,
+    P521Entry = public_key:pem_entry_encode('ECPrivateKey', P521),
+    P521Pem = public_key:pem_encode([P521Entry]),
+    Keyset = #{
+        ~"ksk" => P521Pem,
+        ~"ksk_alg" => 8,
+        ~"ksk_keytag" => 1,
+        ~"zsk" => zsk_private_key(),
+        ~"zsk_alg" => 8,
+        ~"zsk_keytag" => 2,
+        ~"inception" => ~"2016-11-14T11:36:58Z",
+        ~"until" => ~"2017-02-12T11:36:58Z"
+    },
+    Secrets = [P521Pem, P521Bytes, zsk_private_key()],
+    %% A key type erldns doesn't sign with
+    Unsupported = fun() -> erldns_zone_decoder:parse_keysets([Keyset]) end,
+    ?assertMatch(
+        {unsupported_key, {'ECPrivateKey', {namedCurve, _}}}, raised_without(Secrets, Unsupported)
+    ),
+    %% A key that doesn't parse
+    Garbage = ~"-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+    Invalid = fun() -> erldns_zone_decoder:parse_keysets([Keyset#{~"ksk" := Garbage}]) end,
+    ?assertEqual(invalid_key, raised_without(Secrets, Invalid)),
+    %% Keys given as one keyset instead of a list of them
+    NotAList = fun() -> erldns_zone_decoder:parse_keysets(Keyset) end,
+    ?assertEqual(invalid_keysets, raised_without(Secrets, NotAList)),
+    %% A zone without records
+    Zone = #{~"name" => ~"example.com", ~"keys" => [Keyset]},
+    ?assertMatch(
+        {invalid_zone, [_, _]}, raised_without(Secrets, fun() -> erldns_zones:decode(Zone) end)
+    ),
+    ?assertError(invalid_zone, erldns_zones:decode(not_a_zone)).
+
+%% An ML-DSA-44 key loads as its expanded key, or as its seed where the PEM holds only that;
+%% another ML-DSA parameter set fails without the key in the error or its stacktrace.
+%% The keys are plain tuples, because OTP 28.0 has no 'ML-DSAPrivateKey' record
+mldsa44_keys(_) ->
+    Seed = binary:copy(<<16#5A>>, 32),
+    ExpandedKey = binary:copy(<<16#A5>>, 2560),
+    Pem = fun(Key) ->
+        Entry = public_key:pem_entry_encode('PrivateKeyInfo', Key),
+        public_key:pem_encode([Entry])
+    end,
+    SeedOnly = Pem({'ML-DSAPrivateKey', mldsa44, Seed, ~""}),
+    Both = Pem({'ML-DSAPrivateKey', mldsa44, Seed, ExpandedKey}),
+    Keyset = #{
+        ~"ksk" => SeedOnly,
+        ~"ksk_alg" => 18,
+        ~"ksk_keytag" => 1,
+        ~"zsk" => Both,
+        ~"zsk_alg" => 18,
+        ~"zsk_keytag" => 2,
+        ~"inception" => ~"2026-11-16T00:00:00Z",
+        ~"until" => ~"2046-11-16T00:00:00Z"
+    },
+    ?assertMatch(
+        [#keyset{key_signing_key = Seed, zone_signing_key = ExpandedKey}],
+        erldns_zone_decoder:parse_keysets([Keyset])
+    ),
+    MlDsa65 = Pem({'ML-DSAPrivateKey', mldsa65, Seed, ~""}),
+    Unsupported = fun() -> erldns_zone_decoder:parse_keysets([Keyset#{~"ksk" := MlDsa65}]) end,
+    ?assertEqual(
+        {unsupported_key, {'ML-DSAPrivateKey', mldsa65}},
+        raised_without([MlDsa65, Seed, Both, ExpandedKey], Unsupported)
+    ).
+
 json_record_svcb_to_erlang(_) ->
     Name = ~"example.com",
     ?assertEqual(
@@ -592,7 +775,7 @@ json_record_svcb_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -622,7 +805,7 @@ json_record_https_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"HTTPS",
             ~"ttl" => 3600,
@@ -656,7 +839,7 @@ json_record_svcb_mandatory_valid(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -677,7 +860,7 @@ json_record_svcb_mandatory_self_reference(_) ->
     ?assertException(
         error,
         {svcb_mandatory_validation_error, {mandatory_self_reference, ?DNS_SVCB_PARAM_MANDATORY}},
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -696,7 +879,7 @@ json_record_svcb_mandatory_missing_keys(_) ->
     ?assertException(
         error,
         {svcb_mandatory_validation_error, {missing_mandatory_keys, [?DNS_SVCB_PARAM_PORT]}},
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -729,7 +912,7 @@ json_record_https_mandatory_valid(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"HTTPS",
             ~"ttl" => 3600,
@@ -761,7 +944,7 @@ json_record_svcb_no_mandatory(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -792,7 +975,7 @@ json_record_svcb_unknown_param(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -826,7 +1009,7 @@ json_record_svcb_ech_param(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -857,7 +1040,7 @@ json_record_svcb_ipv4hint_binary(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -888,7 +1071,7 @@ json_record_svcb_ipv6hint_binary(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -902,24 +1085,13 @@ json_record_svcb_ipv6hint_binary(_) ->
         })
     ).
 
-json_record_svcb_no_default_alpn_atom(_) ->
+json_record_svcb_no_default_alpn_without_alpn(_) ->
     Name = ~"example.com",
-    %% Test NO_DEFAULT_ALPN with atom 'none' (not just <<"none">>)
-    ?assertEqual(
-        #dns_rr{
-            name = Name,
-            type = ?DNS_TYPE_SVCB,
-            data =
-                #dns_rrdata_svcb{
-                    svc_priority = 1,
-                    target_name = ~"target.example.com",
-                    svc_params = #{
-                        ?DNS_SVCB_PARAM_NO_DEFAULT_ALPN => none
-                    }
-                },
-            ttl = 3600
-        },
-        erldns_zone_decoder:json_record_to_erlang(#{
+    %% RFC 9460 §7.1.1
+    ?assertException(
+        error,
+        {svcb_mandatory_validation_error, {no_default_alpn_without_alpn, _}},
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -939,7 +1111,7 @@ json_record_svcb_ipv4hint_invalid(_) ->
     ?assertException(
         error,
         {invalid_ipv4_in_json, _, _},
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -959,7 +1131,7 @@ json_record_svcb_ipv6hint_invalid(_) ->
     ?assertException(
         error,
         {invalid_ipv6_in_json, _, _},
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -996,7 +1168,7 @@ json_record_svcb_keynnnn_format(_) ->
                 },
             ttl = 120
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 120,
@@ -1028,7 +1200,7 @@ json_record_svcb_keynnnn_format(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SVCB",
             ~"ttl" => 3600,
@@ -1048,7 +1220,7 @@ json_record_null_data(_) ->
     %% Test that records with null data return not_implemented
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => ~"example.com",
             ~"type" => ~"A",
             ~"ttl" => 3600,
@@ -1057,70 +1229,49 @@ json_record_null_data(_) ->
     ).
 
 json_record_unsupported_type(_) ->
-    %% Test that unsupported record types return not_implemented
-    ?assertEqual(
-        not_implemented,
-        erldns_zone_decoder:decode_record(
-            #{
-                ~"name" => ~"example.com",
-                ~"type" => ~"UNKNOWN_TYPE",
-                ~"ttl" => 3600,
-                ~"data" => #{}
-            },
-            []
-        )
-    ).
+    %% Test that unsupported record types are dropped
+    Unsupported = #{
+        ~"name" => ~"example.com",
+        ~"type" => ~"UNKNOWN_TYPE",
+        ~"ttl" => 3600,
+        ~"data" => #{}
+    },
+    ?assertEqual([], decode_records([Unsupported])).
 
 json_record_numeric_type(_) ->
     %% A bare numeric type name is a standard record, not a custom one, and must still be
     %% decoded rather than handed to the custom decoders.
+    Numeric = #{
+        ~"name" => ~"example.com",
+        ~"type" => integer_to_binary(?DNS_TYPE_A),
+        ~"ttl" => 3600,
+        ~"data" => #{~"ip" => ~"192.0.2.1"}
+    },
     ?assertEqual(
-        #dns_rr{
-            name = ~"example.com",
-            type = ?DNS_TYPE_A,
-            data = #dns_rrdata_a{ip = {192, 0, 2, 1}},
-            ttl = 3600
-        },
-        erldns_zone_decoder:decode_record(
-            #{
-                ~"name" => ~"example.com",
-                ~"type" => integer_to_binary(?DNS_TYPE_A),
-                ~"ttl" => 3600,
-                ~"data" => #{~"ip" => ~"192.0.2.1"}
-            },
-            []
-        )
+        [
+            #dns_rr{
+                name = ~"example.com",
+                type = ?DNS_TYPE_A,
+                data = #dns_rrdata_a{ip = {192, 0, 2, 1}},
+                ttl = 3600
+            }
+        ],
+        decode_records([Numeric])
     ).
 
 json_record_unknown_type_reaches_custom_decoders(_) ->
-    %% A type name dns_erlang does not know belongs to a custom decoder. It is reached
-    %% without dns_json raising on the way, which is what makes a zone of such records
-    %% decode in the same time as a zone of standard ones.
+    %% A type name dns_erlang does not know belongs to a custom decoder. erldns_zone_standard
+    %% leaves it as JSON for the pipes after it, without dns_json raising on the way, which
+    %% is what makes a zone of such records decode in the same time as a zone of standard ones.
+    %% A pipe that doesn't decode it leaves it as JSON too.
     %% `TYPE65535' is here because it looks decodable and is not: `dns_names:name_type/1'
     %% has no clause for RFC 3597's generic spelling and `string:to_integer/1' does not
     %% strip the prefix, so dns_json rejects it too and it belongs to the custom decoders.
-    Decoder = fun
-        (#{~"type" := Type, ~"name" := Name, ~"ttl" := Ttl}) when
-            Type =:= ~"CUSTOM"; Type =:= ~"TYPE65535"
-        ->
-            #dns_rr{name = Name, type = 30001, ttl = Ttl, data = ~"custom"};
-        (_) ->
-            not_implemented
-    end,
     lists:foreach(
         fun(Type) ->
-            ?assertEqual(
-                #dns_rr{name = ~"example.com", type = 30001, ttl = 3600, data = ~"custom"},
-                erldns_zone_decoder:decode_record(
-                    #{
-                        ~"name" => ~"example.com",
-                        ~"type" => Type,
-                        ~"ttl" => 3600,
-                        ~"data" => #{}
-                    },
-                    [Decoder]
-                )
-            )
+            Json = #{~"name" => ~"example.com", ~"type" => Type, ~"ttl" => 3600, ~"data" => #{}},
+            Pipes = [erldns_zone_standard, sample_custom_zone_pipe],
+            ?assertMatch([Json], run_pipes(Pipes, [Json]))
         end,
         [~"CUSTOM", ~"TYPE65535"]
     ).
@@ -1128,18 +1279,12 @@ json_record_unknown_type_reaches_custom_decoders(_) ->
 json_record_without_type_name_reaches_custom_decoders(_) ->
     %% `dns_json:from_map/1' guards its record clause on a binary type, so a record without
     %% one is not a standard record by construction: missing, empty and non-binary alike
-    %% belong to the custom decoders, and are left unread when there are none.
-    Decoder = fun(#{~"name" := Name, ~"ttl" := Ttl}) ->
-        #dns_rr{name = Name, type = 30001, ttl = Ttl, data = ~"custom"}
-    end,
+    %% belong to the custom decoders, and are dropped when there are none.
     Untyped = #{~"name" => ~"example.com", ~"ttl" => 3600, ~"data" => #{}},
     lists:foreach(
         fun(JsonRecord) ->
-            ?assertEqual(
-                #dns_rr{name = ~"example.com", type = 30001, ttl = 3600, data = ~"custom"},
-                erldns_zone_decoder:decode_record(JsonRecord, [Decoder])
-            ),
-            ?assertEqual(not_implemented, erldns_zone_decoder:decode_record(JsonRecord, []))
+            ?assertMatch([JsonRecord], run_pipes([erldns_zone_standard], [JsonRecord])),
+            ?assertEqual([], decode_records([JsonRecord]))
         end,
         [Untyped, Untyped#{~"type" => ~""}, Untyped#{~"type" => ?DNS_TYPE_A}]
     ).
@@ -1152,42 +1297,327 @@ json_record_context_filtered(_) ->
             allow => [~"production"]
         }
     }),
-    try
-        %% Record with empty context should be filtered out
-        ?assertEqual(
-            not_implemented,
-            erldns_zone_decoder:decode_record(
-                #{
-                    ~"name" => ~"example.com",
-                    ~"type" => ~"A",
-                    ~"ttl" => 3600,
-                    ~"data" => #{~"ip" => ~"192.0.2.1"},
-                    ~"context" => []
-                },
-                []
-            )
-        ),
-        %% Record with matching context should pass
-        ?assertEqual(
+    Pipes = [erldns_zone_context, erldns_zone_standard],
+    Json = json_a(~"example.com"),
+    %% Record with empty context should be filtered out
+    ?assertMatch([], run_pipes(Pipes, [Json#{~"context" => []}])),
+    %% Record with matching context should pass
+    ?assertMatch(
+        [
             #dns_rr{
                 name = ~"example.com",
                 type = ?DNS_TYPE_A,
                 data = #dns_rrdata_a{ip = {192, 0, 2, 1}},
-                ttl = 3600
-            },
-            erldns_zone_decoder:decode_record(
-                #{
-                    ~"name" => ~"example.com",
-                    ~"type" => ~"A",
-                    ~"ttl" => 3600,
-                    ~"data" => #{~"ip" => ~"192.0.2.1"},
-                    ~"context" => [~"production"]
-                },
-                []
-            )
+                ttl = 60
+            }
+        ],
+        run_pipes(Pipes, [Json#{~"context" => [~"production"]}])
+    ).
+
+zone_pipeline_rejects_bad_pipes(_) ->
+    NonMap = ?FUNCTION_NAME,
+    meck:new(NonMap, [non_strict]),
+    try
+        meck:expect(NonMap, decode, fun(Entries, _) -> Entries end),
+        meck:expect(NonMap, prepare, fun(_) -> not_a_map end),
+        ?assertError({badpipe, {module, nofile}}, run_pipes([this_module_does_not_exist])),
+        ?assertError({badpipe, {module_does_not_export_decode, ?MODULE}}, run_pipes([?MODULE])),
+        ?assertError({badpipe, {function_pipe_has_wrong_arity, _}}, run_pipes([fun(E) -> E end])),
+        ?assertError({badpipe, {invalid_pipe, "a_pipe"}}, run_pipes(["a_pipe"])),
+        ?assertError({badpipe, {module_init_returned_non_map, NonMap}}, run_pipes([NonMap]))
+    after
+        meck:unload(NonMap)
+    end.
+
+zone_pipeline_leaves_out_disabled_pipes(_) ->
+    Disabled = ?FUNCTION_NAME,
+    meck:new(Disabled, [non_strict]),
+    try
+        meck:expect(Disabled, decode, fun(Entries, _) -> Entries end),
+        meck:expect(Disabled, encode, fun(_) -> not_implemented end),
+        meck:expect(Disabled, prepare, fun(_) -> disabled end),
+        ?assertMatch({[], [], [], _}, erldns_zone_pipeline:prepare([Disabled]))
+    after
+        meck:unload(Disabled)
+    end.
+
+zone_pipeline_checks_deps(_) ->
+    ?assertError(
+        {badpipe,
+            {unsatisfied_dependency, #{
+                pipe := erldns_zone_context, requires := erldns_zone_standard
+            }}},
+        run_pipes([erldns_zone_standard, erldns_zone_context])
+    ),
+    Standard = fun erldns_zone_standard:decode_record/3,
+    ?assertMatch(
+        {[Standard], [], [], _},
+        erldns_zone_pipeline:prepare([erldns_zone_context, erldns_zone_standard])
+    ).
+
+zone_pipeline_pipe_returns(_) ->
+    AddKey = fun(Entries, Opts) -> {[a | Entries], Opts#{key => value}} end,
+    SeeKey = fun(Entries, #{key := value, scope := partial}) -> [b | Entries] end,
+    Prepared = erldns_zone_pipeline:prepare([AddKey, SeeKey]),
+    ?assertMatch(
+        {[b, a], #{key := value}},
+        erldns_zone_pipeline:run(
+            [], #{zone_name => ~"", version => ~"", scope => partial}, Prepared
+        )
+    ),
+    Reject = fun(_, _) -> {error, nope} end,
+    ?assertError({zone_rejected, Reject, nope}, run_pipes([Reject])),
+    Bad = fun(_, _) -> foo end,
+    ?assertError({bad_zone_pipe_return, Bad, foo}, run_pipes([Bad])),
+    Raise = fun(_, _) -> erlang:error(boom) end,
+    ?assertError(boom, run_pipes([Raise])).
+
+%% Every decode_record/3 runs before any decode/2, wherever they are in the pipeline, and gets the
+%% record as it was given along with the record as the pipes before it left it. The options it
+%% returns reach the pipes after it, the records after it, and every decode/2.
+zone_record_pipes_run_first(_) ->
+    Spy = spy(),
+    Double = fun(_, #{~"n" := N} = Entry, _) -> Entry#{~"n" := 2 * N} end,
+    %% Counts the records it gets, and drops those marked drop
+    Count = fun
+        (#{~"drop" := true}, _, Opts) -> {drop, Opts#{seen => maps:get(seen, Opts, 0) + 1}};
+        (_, Entry, Opts) -> {Entry, Opts#{seen => maps:get(seen, Opts, 0) + 1}}
+    end,
+    %% Drops those marked skip, once Count has counted them
+    Skip = fun
+        (#{~"skip" := true}, _, _) -> drop;
+        (_, Entry, _) -> Entry
+    end,
+    Given = fun(#{~"n" := N}, Entry, #{scope := zone, seen := SoFar}) ->
+        Entry#{~"given" => N, ~"seen" => SoFar}
+    end,
+    Entries = [
+        #{~"n" => 1}, #{~"n" => 2, ~"drop" => true}, #{~"n" => 3, ~"skip" => true}, #{~"n" => 4}
+    ],
+    Decoded = [
+        #{~"n" => 2, ~"given" => 1, ~"seen" => 1}, #{~"n" => 8, ~"given" => 4, ~"seen" => 4}
+    ],
+    ?assertMatch(Decoded, run_pipes([Spy, Double, Count, Skip, Given], Entries)),
+    {Spied, #{seen := Seen}} = spied(),
+    ?assertEqual({Decoded, 4}, {Spied, Seen}),
+    Reject = fun(_, _, _) -> {error, nope} end,
+    ?assertError({zone_rejected, Reject, nope}, run_pipes([Reject], Entries)),
+    %% A record pipe that returns no record fails the decode, as a codec's not_implemented would
+    Bad = fun(_, _, _) -> not_implemented end,
+    ?assertError({bad_zone_pipe_return, Bad, not_implemented}, run_pipes([Bad], Entries)),
+    BadWithOpts = fun(_, _, Opts) -> {not_implemented, Opts} end,
+    ?assertError(
+        {bad_zone_pipe_return, BadWithOpts, {not_implemented, _}}, run_pipes([BadWithOpts], Entries)
+    ),
+    ?assertMatch({[Double], [Spy], [], _}, erldns_zone_pipeline:prepare([Spy, Double])).
+
+decode_records_of_a_partial_zone(_) ->
+    Record = a_rr(~"d.example.com", {192, 0, 2, 2}),
+    Entries = [Record, json_a(~"a.example.com"), Record],
+    Records = decode_records(Entries),
+    ?assertMatch([#dns_rr{name = ~"a.example.com"}, Record], Records).
+
+zone_context_filters_json_records(_) ->
+    Options = #{match_empty => true, allow => [~"AMS"]},
+    application:set_env(erldns, zones, #{context_options => Options}),
+    Json = json_a(~"example.com"),
+    Served = [
+        a_rr(~"example.com", {192, 0, 2, 1}),
+        Json,
+        Json#{~"context" => null},
+        Json#{~"context" => []},
+        Json#{~"context" => [~"TKO", ~"AMS"]}
+    ],
+    %% Not a JSON object, so logged as unsupported and dropped before the pipes
+    NotAnObject = ~"not an object",
+    Entries = Served ++ [NotAnObject, Json#{~"context" => [~"TKO"]}],
+    ?assertMatch(Served, run_pipes([erldns_zone_context], Entries)),
+    application:set_env(erldns, zones, #{context_options => #{allow => [~"AMS"]}}),
+    ?assertMatch([_, _, _, _], run_pipes([erldns_zone_context], Entries)),
+    application:unset_env(erldns, zones),
+    ?assertMatch({[], [], [], _}, erldns_zone_pipeline:prepare([erldns_zone_context])).
+
+zone_pipeline_kept_by_worker(_) ->
+    start_pipeline_worker(#{pipeline => ?SAMPLE_PIPELINE}),
+    Standard = fun erldns_zone_standard:decode_record/3,
+    Sample = fun sample_custom_zone_pipe:decode_record/3,
+    SampleEncode = fun sample_custom_zone_pipe:encode/1,
+    ?assertMatch(
+        {[Standard, Sample], [], [SampleEncode], _},
+        persistent_term:get(erldns_zone_pipeline)
+    ),
+    ?assertEqual(not_implemented, gen_server:call(erldns_zone_pipeline_worker, unexpected)),
+    ok = gen_server:cast(erldns_zone_pipeline_worker, unexpected),
+    stop_pipeline_worker(),
+    ?assertEqual(undefined, persistent_term:get(erldns_zone_pipeline, undefined)).
+
+zone_pipeline_without_worker(_) ->
+    eventually(fun() -> undefined =:= whereis(erldns_zone_pipeline_worker) end),
+    ?assertEqual(undefined, persistent_term:get(erldns_zone_pipeline, undefined)),
+    Options = #{allow => [~"AMS"]},
+    Config = #{pipeline => ?SAMPLE_PIPELINE, context_options => Options},
+    application:set_env(erldns, zones, Config),
+    Zone = sample_zone([~"AMS"]),
+    Hidden = sample_zone([~"TKO"]),
+    ?assertMatch(
+        #zone{records = [#dns_rr{}, #dns_rr{type = 40000}]}, erldns_zones:decode(Zone)
+    ),
+    ?assertMatch(#zone{records = [_]}, erldns_zones:decode(Hidden)).
+
+context_options_read_when_worker_starts(_) ->
+    Pipeline = ?SAMPLE_PIPELINE,
+    start_pipeline_worker(#{pipeline => Pipeline, context_options => #{allow => [~"AMS"]}}),
+    application:set_env(erldns, zones, #{
+        pipeline => Pipeline, context_options => #{allow => [~"TKO"]}
+    }),
+    Zone = sample_zone([~"AMS"]),
+    ?assertMatch(#zone{records = [_, _]}, erldns_zones:decode(Zone)),
+    stop_pipeline_worker().
+
+%% The options as the worker prepared them, and without the worker as the configuration gives them
+zone_pipeline_opts(_) ->
+    Pipeline = ?SAMPLE_PIPELINE,
+    start_pipeline_worker(#{pipeline => Pipeline, context_options => #{allow => [~"AMS"]}}),
+    application:set_env(erldns, zones, #{
+        pipeline => Pipeline, context_options => #{allow => [~"TKO"]}
+    }),
+    ?assertMatch(#{scope := zone}, erldns_zone_pipeline:get_opts()),
+    ?assertEqual([~"AMS"], allowed_contexts(erldns_zone_pipeline:get_opts())),
+    stop_pipeline_worker(),
+    ?assertEqual([~"TKO"], allowed_contexts(erldns_zone_pipeline:get_opts())).
+
+allowed_contexts(#{erldns_zone_context := {_, Allow}}) ->
+    sets:to_list(Allow).
+
+zone_pipes_see_zone_file_records(Config) ->
+    start_pipeline_worker(#{pipeline => [spy(), erldns_zone_standard]}),
+    DataDir = proplists:get_value(data_dir, Config),
+    Path = filename:join(DataDir, "example.zone"),
+    [#zone{records = Records}] = erldns_zone_loader_worker:do_load_file(Path, DataDir, true),
+    {Entries, Opts} = spied(),
+    ?assert(lists:all(fun(Entry) -> is_record(Entry, dns_rr) end, Entries)),
+    ?assertEqual(lists:usort(Entries), Records),
+    ?assertMatch(#{scope := zone, zone_name := ~"example.com."}, Opts),
+    stop_pipeline_worker().
+
+zone_pipe_encodes_its_records(_) ->
+    eventually(fun() -> undefined =:= whereis(erldns_zone_cache) end),
+    {ok, _} = erldns_zone_cache:start_link(),
+    start_pipeline_worker(#{pipeline => [erldns_zone_standard, sample_custom_zone_pipe]}),
+    #zone{records = Records} = erldns_zones:decode(sample_zone([])),
+    %% No pipe encodes this type, so it is left out
+    Unknown = #dns_rr{name = ~"u.example.com", type = 40001, ttl = 60, data = ~"data"},
+    Zone = erldns_zones:build_zone(~"example.com", ~"", [Unknown | Records], []),
+    ok = erldns_zone_cache:put_zone(Zone),
+    #{~"erldns" := #{~"zone" := #{~"records" := Json}}} = erldns_zones:encode(cached(Zone)),
+    ?assertMatch(
+        [
+            #{~"name" := ~"a.example.com.", ~"type" := ~"A"},
+            #{~"name" := ~"s.example.com.", ~"type" := ~"SAMPLE", ~"content" := ~"example.net"}
+        ],
+        lists:sort(fun(A, B) -> maps:get(~"name", A) =< maps:get(~"name", B) end, Json)
+    ),
+    stop_pipeline_worker(),
+    gen_server:stop(erldns_zone_cache).
+
+%% The pipes get the caller's options, with the zone's own name and version over the caller's
+zone_pipes_see_the_callers_opts(_) ->
+    start_pipeline_worker(#{pipeline => [spy(), erldns_zone_standard]}),
+    Json = json_a(~"a.example.com"),
+    Zone = #{~"name" => ~"example.com", ~"sha" => ~"abc", ~"records" => [Json]},
+    ?assertMatch(#zone{records = [_]}, erldns_zones:decode(Zone, #{extra => 1})),
+    ?assertMatch(
+        #{extra := 1, scope := zone, zone_name := ~"example.com", version := ~"abc"},
+        spied_opts()
+    ),
+    _ = erldns_zones:decode(Zone, #{scope => partial}),
+    ?assertMatch(#{scope := partial}, spied_opts()),
+    _ = erldns_zones:decode(Zone, #{zone_name => ~"example.net", version => ~"other"}),
+    ?assertMatch(#{zone_name := ~"example.com", version := ~"abc"}, spied_opts()),
+    ?assertMatch([_], decode_records([Json])),
+    ?assertMatch(#{scope := partial, version := ~"", zone_name := ~"example.com"}, spied_opts()),
+    stop_pipeline_worker().
+
+%% The options as the last pipe left them, after the records are sorted and deduplicated
+zone_pipes_hand_back_their_opts(_) ->
+    Count = fun(Entries, Opts) -> {Entries, Opts#{count => length(Entries)}} end,
+    start_pipeline_worker(#{pipeline => [erldns_zone_standard, Count]}),
+    Json = json_a(~"a.example.com"),
+    Zone = #{~"name" => ~"example.com", ~"sha" => ~"abc", ~"records" => [Json, Json]},
+    ?assertMatch(
+        {#zone{records = [_]}, #{count := 2, extra := 1, scope := zone}},
+        erldns_zones:decode_with_opts(Zone, #{extra => 1})
+    ),
+    ?assertMatch(
+        {[#dns_rr{}], #{count := 1, scope := partial, zone_name := ~"example.com"}},
+        erldns_zones:decode_records_with_opts([Json], #{zone_name => ~"example.com"})
+    ),
+    ?assertError({invalid_zone, [~"name"]}, erldns_zones:decode_with_opts(#{~"name" => x}, #{})),
+    ?assertError(invalid_zone, erldns_zones:decode_with_opts(not_a_zone, #{})),
+    stop_pipeline_worker().
+
+%% A decode_record/3 after decoding keeps a key of the record's JSON in the options, and a
+%% decode/2, though listed before it, runs after it and copies the record to the other names
+zone_pipeline_from_config(_) ->
+    Keep = fun
+        (#{~"extra_names" := Names}, #dns_rr{} = Record, Opts) ->
+            Copies = maps:get(copies, Opts, []),
+            {Record, Opts#{copies => [{Record, Names} | Copies]}};
+        (_, Entry, _) ->
+            Entry
+    end,
+    Copy = fun(Entries, Opts) ->
+        Copies = maps:get(copies, Opts, []),
+        Entries ++ [Record#dns_rr{name = Name} || {Record, Names} <- Copies, Name <- Names]
+    end,
+    Pipeline = [erldns_zone_context, Copy, erldns_zone_standard, sample_custom_zone_pipe, Keep],
+    start_pipeline_worker(#{pipeline => Pipeline}),
+    Copied = (json_a(~"p.example.com"))#{~"extra_names" => [~"q.example.com"]},
+    #{~"records" := Records} = Zone = sample_zone([]),
+    #zone{records = Decoded} = erldns_zones:decode(Zone#{~"records" := [Copied | Records]}),
+    ?assertMatch(
+        [
+            #dns_rr{name = ~"a.example.com"},
+            #dns_rr{name = ~"p.example.com", type = ?DNS_TYPE_A},
+            #dns_rr{name = ~"q.example.com", type = ?DNS_TYPE_A},
+            #dns_rr{type = 40000}
+        ],
+        Decoded
+    ),
+    ?assertMatch([_], erldns_zone_pipeline:encoders()),
+    ?assertMatch([_, _], decode_records([Copied])),
+    stop_pipeline_worker().
+
+zone_pipeline_bad_config(_) ->
+    erlang:process_flag(trap_exit, true),
+    eventually(fun() -> undefined =:= whereis(erldns_zone_pipeline_worker) end),
+    Codec = ?FUNCTION_NAME,
+    meck:new(Codec, [non_strict]),
+    meck:expect(Codec, decode, fun(_) -> not_implemented end),
+    meck:expect(Codec, encode, fun(_) -> not_implemented end),
+    BadConfigs = [
+        {#{codecs => []}, {badconfig, codecs_moved_to_pipeline}},
+        {
+            #{context_options => [{allow, [~"AMS"]}]},
+            {badconfig, {invalid_context_options, [{allow, [~"AMS"]}]}}
+        },
+        {
+            #{pipeline => erldns_zone_standard},
+            {badconfig, {invalid_pipeline, erldns_zone_standard}}
+        },
+        {#{pipeline => [this_module_does_not_exist]}, {badpipe, {module, nofile}}},
+        {#{pipeline => [Codec]}, {badpipe, {module_does_not_export_decode, Codec}}}
+    ],
+    try
+        lists:foreach(
+            fun({ZonesConfig, Reason}) ->
+                application:set_env(erldns, zones, ZonesConfig),
+                ?assertMatch({error, {Reason, _}}, erldns_zone_pipeline_worker:start_link())
+            end,
+            BadConfigs
         )
     after
-        application:unset_env(erldns, zones)
+        meck:unload(Codec)
     end.
 
 json_record_openpgpkey_to_erlang(_) ->
@@ -1200,7 +1630,7 @@ json_record_openpgpkey_to_erlang(_) ->
             data = #dns_rrdata_openpgpkey{data = <<1, 2, 3, 4, 5>>},
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"OPENPGPKEY",
             ~"ttl" => 3600,
@@ -1211,7 +1641,7 @@ json_record_openpgpkey_to_erlang(_) ->
     %% Negative case: invalid base64 data
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"OPENPGPKEY",
             ~"ttl" => 3600,
@@ -1237,7 +1667,7 @@ json_record_smimea_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SMIMEA",
             ~"ttl" => 3600,
@@ -1254,7 +1684,7 @@ json_record_smimea_to_erlang(_) ->
     %% Negative case: invalid base64 data
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"OPENPGPKEY",
             ~"ttl" => 3600,
@@ -1265,7 +1695,7 @@ json_record_smimea_to_erlang(_) ->
     %% Negative case: invalid hex data (odd number of characters)
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SMIMEA",
             ~"ttl" => 3600,
@@ -1281,7 +1711,7 @@ json_record_smimea_to_erlang(_) ->
     %% Negative case: invalid hex characters
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"SMIMEA",
             ~"ttl" => 3600,
@@ -1309,7 +1739,7 @@ json_record_uri_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"URI",
             ~"ttl" => 3600,
@@ -1332,7 +1762,7 @@ json_record_wallet_to_erlang(_) ->
             data = #dns_rrdata_wallet{data = WalletData},
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"WALLET",
             ~"ttl" => 3600,
@@ -1351,7 +1781,7 @@ json_record_eui48_to_erlang(_) ->
             data = #dns_rrdata_eui48{address = <<0, 17, 34, 51, 68, 85>>},
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"EUI48",
             ~"ttl" => 3600,
@@ -1362,7 +1792,7 @@ json_record_eui48_to_erlang(_) ->
     %% Negative case: invalid hex (wrong length - not 12 hex chars = 6 bytes)
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"EUI48",
             ~"ttl" => 3600,
@@ -1374,7 +1804,7 @@ json_record_eui48_to_erlang(_) ->
     %% Negative case: invalid hex characters
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"EUI48",
             ~"ttl" => 3600,
@@ -1393,7 +1823,7 @@ json_record_eui64_to_erlang(_) ->
             data = #dns_rrdata_eui64{address = <<0, 17, 34, 51, 68, 85, 102, 119>>},
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"EUI64",
             ~"ttl" => 3600,
@@ -1404,7 +1834,7 @@ json_record_eui64_to_erlang(_) ->
     %% Negative case: invalid hex (wrong length - not 16 hex chars = 8 bytes)
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"EUI64",
             ~"ttl" => 3600,
@@ -1416,7 +1846,7 @@ json_record_eui64_to_erlang(_) ->
     %% Negative case: invalid hex characters
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"EUI64",
             ~"ttl" => 3600,
@@ -1439,7 +1869,7 @@ json_record_csync_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"CSYNC",
             ~"ttl" => 3600,
@@ -1467,7 +1897,7 @@ json_record_dsync_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"DSYNC",
             ~"ttl" => 3600,
@@ -1499,7 +1929,7 @@ json_record_zonemd_to_erlang(_) ->
                 },
             ttl = 3600
         },
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"ZONEMD",
             ~"ttl" => 3600,
@@ -1515,7 +1945,7 @@ json_record_zonemd_to_erlang(_) ->
     %% Negative case: invalid hex (odd number of characters)
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"ZONEMD",
             ~"ttl" => 3600,
@@ -1532,7 +1962,7 @@ json_record_zonemd_to_erlang(_) ->
     %% Negative case: invalid hex characters
     ?assertEqual(
         not_implemented,
-        erldns_zone_decoder:json_record_to_erlang(#{
+        erldns_zone_standard:json_record_to_erlang(#{
             ~"name" => Name,
             ~"type" => ~"ZONEMD",
             ~"ttl" => 3600,
@@ -1573,9 +2003,9 @@ encode_decode_svcb(_) ->
             },
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"ver", [Record, RecordWithParams], []),
+    Zone = erldns_zones:build_zone(Name, ~"ver", [Record, RecordWithParams], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_, _], Encoded),
     [EncodedRecord, EncodedRecordWithParams] = lists:sort(Encoded),
     ?assertMatch(#{~"type" := ~"SVCB", ~"name" := _, ~"ttl" := 120}, EncodedRecord),
@@ -1609,9 +2039,9 @@ encode_decode_https(_) ->
             },
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"ver", [Record, RecordWithParams], []),
+    Zone = erldns_zones:build_zone(Name, ~"ver", [Record, RecordWithParams], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_, _], Encoded),
     [EncodedRecord, EncodedRecordWithParams] = lists:sort(Encoded),
     ?assertMatch(#{~"type" := ~"HTTPS", ~"name" := _, ~"ttl" := 3600}, EncodedRecord),
@@ -1629,9 +2059,9 @@ encode_decode_openpgpkey(_) ->
         data = #dns_rrdata_openpgpkey{data = <<1, 2, 3, 4, 5>>},
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"", [Record], []),
+    Zone = erldns_zones:build_zone(Name, ~"", [Record], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_], Encoded),
     [EncodedRecord] = Encoded,
     ?assertMatch(#{~"type" := ~"OPENPGPKEY", ~"name" := _, ~"ttl" := 3600}, EncodedRecord).
@@ -1656,9 +2086,9 @@ encode_decode_smimea(_) ->
             },
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"", [Record], []),
+    Zone = erldns_zones:build_zone(Name, ~"", [Record], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_], Encoded),
     [EncodedRecord] = Encoded,
     ?assertMatch(#{~"type" := ~"SMIMEA", ~"name" := _, ~"ttl" := 3600}, EncodedRecord).
@@ -1676,9 +2106,9 @@ encode_decode_uri(_) ->
             },
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"", [Record], []),
+    Zone = erldns_zones:build_zone(Name, ~"", [Record], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_], Encoded),
     [EncodedRecord] = Encoded,
     ?assertMatch(#{~"type" := ~"URI", ~"name" := _, ~"ttl" := 3600}, EncodedRecord).
@@ -1691,9 +2121,9 @@ encode_decode_wallet(_) ->
         data = #dns_rrdata_wallet{data = [~"BTC", ~"abcdefghijklmnopqrstuvwxyz"]},
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"", [Record], []),
+    Zone = erldns_zones:build_zone(Name, ~"", [Record], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_], Encoded),
     [EncodedRecord] = Encoded,
     ?assertMatch(#{~"type" := ~"WALLET", ~"name" := _, ~"ttl" := 3600}, EncodedRecord).
@@ -1706,9 +2136,9 @@ encode_decode_eui48(_) ->
         data = #dns_rrdata_eui48{address = <<0, 17, 34, 51, 68, 85>>},
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"", [Record], []),
+    Zone = erldns_zones:build_zone(Name, ~"", [Record], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_], Encoded),
     [EncodedRecord] = Encoded,
     ?assertMatch(#{~"type" := ~"EUI48", ~"name" := _, ~"ttl" := 3600}, EncodedRecord).
@@ -1721,9 +2151,9 @@ encode_decode_eui64(_) ->
         data = #dns_rrdata_eui64{address = <<0, 17, 34, 51, 68, 85, 102, 119>>},
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"", [Record], []),
+    Zone = erldns_zones:build_zone(Name, ~"", [Record], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_], Encoded),
     [EncodedRecord] = Encoded,
     ?assertMatch(#{~"type" := ~"EUI64", ~"name" := _, ~"ttl" := 3600}, EncodedRecord).
@@ -1741,9 +2171,9 @@ encode_decode_csync(_) ->
             },
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"", [Record], []),
+    Zone = erldns_zones:build_zone(Name, ~"", [Record], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_], Encoded),
     [EncodedRecord] = Encoded,
     ?assertMatch(#{~"type" := ~"CSYNC", ~"name" := _, ~"ttl" := 3600}, EncodedRecord).
@@ -1762,9 +2192,9 @@ encode_decode_dsync(_) ->
             },
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"", [Record], []),
+    Zone = erldns_zones:build_zone(Name, ~"", [Record], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_], Encoded),
     [EncodedRecord] = Encoded,
     ?assertMatch(#{~"type" := ~"DSYNC", ~"name" := _, ~"ttl" := 3600}, EncodedRecord).
@@ -1787,9 +2217,9 @@ encode_decode_zonemd(_) ->
             },
         ttl = 3600
     },
-    Zone = erldns_zone_codec:build_zone(Name, ~"", [Record], []),
+    Zone = erldns_zones:build_zone(Name, ~"", [Record], []),
     erldns_zone_cache:put_zone(Zone),
-    Encoded = erldns_zone_codec:encode(cached(Zone), #{mode => zone_records_to_json}),
+    Encoded = erldns_zones:encode(cached(Zone), #{mode => zone_records_to_json}),
     ?assertMatch([_], Encoded),
     [EncodedRecord] = Encoded,
     ?assertMatch(#{~"type" := ~"ZONEMD", ~"name" := _, ~"ttl" := 3600}, EncodedRecord).
@@ -1855,6 +2285,15 @@ load_zonefile(Config) ->
     LoadConfig = #{path => Path, format => zonefile},
     ?assertMatch(1, erldns_zone_loader:load_zones(LoadConfig)).
 
+load_zonefile_drops_duplicate_records(Config) ->
+    PrivDir = proplists:get_value(priv_dir, Config),
+    Path = filename:join(PrivDir, "duplicates.zone"),
+    Soa = ~"@ IN SOA ns1.example.com. admin.example.com. 1 3600 1800 604800 86400\n",
+    A = ~"@ IN A 192.0.2.1\n",
+    ok = file:write_file(Path, [~"$ORIGIN example.com.\n$TTL 3600\n", Soa, A, A]),
+    [Zone] = erldns_zone_loader_worker:do_load_file(Path, PrivDir, true),
+    ?assertMatch(#zone{record_count = 2, records = [_, _]}, Zone).
+
 %% Exercises `do_load_file/3` (extension dispatch + zonefile parsing) without the getter/supervisor.
 worker_do_load_file_zonefile(Config) ->
     DataDir = proplists:get_value(data_dir, Config),
@@ -1915,8 +2354,8 @@ load_zonefile_with_custom_decoder(Config) ->
     Result = erldns_zone_loader:load_zones(LoadConfig),
     ?assertMatch(1, Result),
     Records = erldns_zone_cache:get_zone_records(~"example-rfc3597.com"),
-    %% RFC 3597 hex RDATA is stored as binary;
-    %% it is not passed through custom JSON codecs (those apply to JSON zone files).
+    %% RFC 3597 hex RDATA is stored as binary: sample_custom_zone_pipe gets the record already
+    %% decoded, and leaves it as it is.
     ?assert(
         lists:any(
             fun
@@ -2222,7 +2661,7 @@ wildcard_deep_path_parent_record_labels(_) ->
         ttl = 120,
         data = #dns_rrdata_a{ip = {1, 1, 1, 1}}
     },
-    Zone = erldns_zone_codec:build_zone(ZoneName, <<>>, [SOA, WildcardFoo], []),
+    Zone = erldns_zones:build_zone(ZoneName, <<>>, [SOA, WildcardFoo], []),
     ok = erldns_zone_cache:put_zone(Zone),
     #zone{} = ZoneLookup = erldns_zone_cache:lookup_zone(ZoneName),
     %% No bar.foo record; wildcard is only at *.foo. baz.bar.foo must match via *.foo.
@@ -2262,7 +2701,7 @@ ent_blocks_wildcard_deep_path(_) ->
         ttl = 120,
         data = #dns_rrdata_a{ip = {1, 1, 1, 1}}
     },
-    Zone = erldns_zone_codec:build_zone(ZoneName, <<>>, [SOA, BarFoo, WildcardFoo], []),
+    Zone = erldns_zones:build_zone(ZoneName, <<>>, [SOA, BarFoo, WildcardFoo], []),
     ok = erldns_zone_cache:put_zone(Zone),
     #zone{} = ZoneLookup = erldns_zone_cache:lookup_zone(ZoneName),
     %% gore.foo is not in baz.bar.foo (ENT), so *.foo can used per RFC 4592 to match.
@@ -2311,7 +2750,7 @@ exact_parent_blocks_wildcard_rfc4592(_) ->
         ttl = 2,
         data = #dns_rrdata_a{ip = {2, 2, 2, 2}}
     },
-    Zone = erldns_zone_codec:build_zone(ZoneName, <<>>, [SOA, BarFoo, WildcardFoo], []),
+    Zone = erldns_zones:build_zone(ZoneName, <<>>, [SOA, BarFoo, WildcardFoo], []),
     ok = erldns_zone_cache:put_zone(Zone),
     #zone{} = ZoneLookup = erldns_zone_cache:lookup_zone(ZoneName),
     Exact = dns_domain:join([~"bar", ~"foo" | ZoneLabels]),
@@ -2421,7 +2860,7 @@ put_zone(_) ->
             },
         ttl = 3600
     },
-    Z = erldns_zone_codec:build_zone(ZoneName, ~"", [SOA, RR], []),
+    Z = erldns_zones:build_zone(ZoneName, ~"", [SOA, RR], []),
     ?assertMatch(ok, erldns_zone_cache:put_zone(Z)),
     ?assertMatch(#zone{}, erldns_zone_cache:get_authoritative_zone(~"a1.put_zone.com")),
     ?assertMatch(ok, erldns_zone_cache:put_zone({~"a2.put_zone.com", ~"", []})),
@@ -2431,7 +2870,7 @@ put_zone(_) ->
 
 put_zone_rrset(_) ->
     ZoneNameNet = dns_domain:to_lower(~"example.net"),
-    ZoneNet = erldns_zone_codec:build_zone(ZoneNameNet, ~"irrelevantDigest", [], []),
+    ZoneNet = erldns_zones:build_zone(ZoneNameNet, ~"irrelevantDigest", [], []),
     ?assertMatch(zone_not_found, erldns_zone_cache:put_zone_rrset(ZoneNet, ~"a.example.net", 5, 1)),
     ZoneName = dns_domain:to_lower(~"example.com"),
     ZoneLabels = dns_domain:split(ZoneName),
@@ -2442,7 +2881,7 @@ put_zone_rrset(_) ->
         ttl = 5,
         type = ?DNS_TYPE_CNAME
     },
-    Zone = erldns_zone_codec:build_zone(ZoneName, ~"irrelevantDigest", [Record], []),
+    Zone = erldns_zones:build_zone(ZoneName, ~"irrelevantDigest", [Record], []),
     ?assertMatch(
         ok,
         erldns_zone_cache:put_zone_rrset(
@@ -2477,7 +2916,7 @@ put_zone_rrset_fetch_soa_match(_) ->
         data = SoaData,
         ttl = 3600
     },
-    Z = erldns_zone_codec:build_zone(ZoneName, ~"Digest-01", [SOA], []),
+    Z = erldns_zones:build_zone(ZoneName, ~"Digest-01", [SOA], []),
     ?assertMatch(ok, erldns_zone_cache:put_zone(Z)),
     ZoneBase = erldns_zone_cache:get_authoritative_zone(ZoneName),
     SoaRecordsInCache = erldns_zone_cache:get_records_by_name_and_type(ZoneName, ?DNS_TYPE_SOA),
@@ -2604,7 +3043,7 @@ put_zone_rrset_after_soa_delete(_) ->
         data = TxtData,
         ttl = 3600
     },
-    Z = erldns_zone_codec:build_zone(ZoneName, ~"Digest-01", [TXT], []),
+    Z = erldns_zones:build_zone(ZoneName, ~"Digest-01", [TXT], []),
     ?assertMatch(ok, erldns_zone_cache:put_zone(Z)),
     ZoneBase = erldns_zone_cache:lookup_zone(ZoneName),
     % No SOA
@@ -2818,6 +3257,47 @@ put_zone_keeps_sync_counters(_) ->
         erldns_zone_cache:get_rrset_sync_counter(ZoneLabels, dns_domain:split(RRFqdn), ?DNS_TYPE_A)
     ).
 
+%% RRSet changes keep a zone's opts, replacing the zone replaces them.
+rrset_changes_keep_zone_opts(_) ->
+    ZoneName = unique_name(zone_opts),
+    RRFqdn = <<"www.", ZoneName/binary>>,
+    Record = a_rr(RRFqdn, {1, 2, 3, 4}),
+    Zone = erldns_zones:build_zone(ZoneName, ~"v1", [soa_rr(ZoneName)], []),
+    ok = erldns_zone_cache:put_zone(Zone#zone{opts = #{setting => on}}),
+    ok = erldns_zone_cache:put_zone_rrset({ZoneName, ~"v2", [Record]}, RRFqdn, ?DNS_TYPE_A, 1),
+    Put = erldns_zone_cache:lookup_zone(ZoneName),
+    ?assertEqual({~"v2", #{setting => on}}, {Put#zone.version, Put#zone.opts}),
+    ok = erldns_zone_cache:delete_zone_rrset(ZoneName, ~"v3", RRFqdn, ?DNS_TYPE_A, 2),
+    Deleted = erldns_zone_cache:lookup_zone(ZoneName),
+    ?assertEqual({~"v3", #{setting => on}}, {Deleted#zone.version, Deleted#zone.opts}),
+    ok = erldns_zone_cache:put_zone({ZoneName, ~"v4", [soa_rr(ZoneName)]}),
+    Replaced = erldns_zone_cache:lookup_zone(ZoneName),
+    ?assertEqual(#{}, Replaced#zone.opts).
+
+%% Lowered, the counter no longer declines a deletion it would have before, and the records are
+%% left as they were until one comes.
+put_rrset_sync_counter_lowers_it(_) ->
+    {ZoneName, RRFqdn} = zone_with_counted_rrset(put_counter_lower, 99),
+    Records = erldns_zone_cache:get_records_by_name_and_type(RRFqdn, ?DNS_TYPE_A),
+    ?assertEqual(ok, erldns_zone_cache:put_rrset_sync_counter(ZoneName, RRFqdn, ?DNS_TYPE_A, 3)),
+    ?assertEqual(3, rrset_sync_counter(ZoneName, RRFqdn)),
+    ?assertEqual(Records, erldns_zone_cache:get_records_by_name_and_type(RRFqdn, ?DNS_TYPE_A)),
+    ok = erldns_zone_cache:delete_zone_rrset(ZoneName, ~"v1", RRFqdn, ?DNS_TYPE_A, 4),
+    ?assertEqual([], erldns_zone_cache:get_records_by_name_and_type(RRFqdn, ?DNS_TYPE_A)),
+    ?assertEqual(4, rrset_sync_counter(ZoneName, RRFqdn)).
+
+put_rrset_sync_counter_same_key_however_spelled(_) ->
+    {ZoneName, RRFqdn} = zone_with_counted_rrset(put_counter_spelling, 99),
+    Upper = string:uppercase(RRFqdn),
+    ok = erldns_zone_cache:put_rrset_sync_counter(
+        string:uppercase(ZoneName), Upper, ?DNS_TYPE_A, 3
+    ),
+    ?assertEqual(3, rrset_sync_counter(ZoneName, RRFqdn)),
+    ZoneLabels = dns_domain:split(ZoneName),
+    RRFqdnLabels = dns_domain:split(RRFqdn),
+    ok = erldns_zone_cache:put_rrset_sync_counter(ZoneLabels, RRFqdnLabels, ?DNS_TYPE_A, 2),
+    ?assertEqual(2, rrset_sync_counter(ZoneName, RRFqdn)).
+
 %% Readers resolve names that every version of a zone holds while the zone is replaced over and
 %% over, and must never find one missing.
 put_zone_never_hides_names_it_keeps(_) ->
@@ -2860,6 +3340,18 @@ read_until_stopped(ZoneName, Names, Stop, Reads, Missing) ->
 %% A staged zone is reachable only through its own header until it is committed, and what is
 %% staged onto it in between goes live with it. A header read before the commit keeps reading
 %% the version it was read at.
+generations_rise_per_zone_and_spread_zones(_) ->
+    Staged = [
+        erldns_zone_cache:stage_zone({Name, ~"v1", [soa_rr(Name)]})
+     || Name <- [~"gens-one.test", ~"gens-one.test", ~"gens-two.test"]
+    ],
+    [One, OneAgain, Two] = Gens = [Gen || #zone{gen = Gen} <- Staged],
+    ?assert(One < OneAgain),
+    ?assertEqual(One bsr 39, OneAgain bsr 39),
+    ?assertNotEqual(One bsr 39, Two bsr 39),
+    ?assertEqual([0, 0, 0], [erts_debug:flat_size(Gen) || Gen <- Gens]),
+    lists:foreach(fun erldns_zone_cache:discard_zone/1, Staged).
+
 staged_zone_goes_live_on_commit(_) ->
     ZoneName = unique_name(staged),
     Www = <<"www.", ZoneName/binary>>,
@@ -2937,6 +3429,21 @@ replaced_zone_outlives_a_late_settle(_) ->
     ?assertMatch(
         {exact, [#dns_rr{data = #dns_rrdata_a{ip = {192, 0, 2, 2}}}]}, resolve_a(Second, Www)
     ).
+
+%% The cache refuses a header that has no labels. This must not stop the cache, because the cache
+%% owns the tables of all zones.
+header_without_labels_spares_the_cache(_) ->
+    application:set_env(erldns, zones, #{grace_period => 0}),
+    ZoneName = unique_name(bystander),
+    ok = erldns_zone_cache:put_zone({ZoneName, ~"v1", [soa_rr(ZoneName)]}),
+    Cache = whereis(erldns_zone_cache),
+    Ref = monitor(process, Cache),
+    ?assertEqual({error, not_staged}, erldns_zone_cache:commit_zone(#zone{name = ZoneName})),
+    receive
+        {'DOWN', Ref, process, Cache, Reason} -> ct:fail({cache_stopped, Reason})
+    after 500 -> demonitor(Ref, [flush])
+    end,
+    ?assertMatch(#zone{}, erldns_zone_cache:lookup_zone(ZoneName)).
 
 %% A process that stages a zone and dies before settling it would leave its records behind, out of
 %% reach of anything keyed by zone. A commit arriving later finds nothing to publish, and takes with
@@ -3036,6 +3543,296 @@ replaced_zone_is_dropped_after_the_grace_period(_) ->
     ?assertEqual(zone_not_found, erldns_zone_cache:lookup_zone(ZoneName)),
     eventually(fun() -> [] =:= erldns_zone_cache:get_zone_records(Deleted) end).
 
+%% Several RRSets of a name, one of them removed, with the sync counter of one only
+put_zone_rrsets_writes_them_at_once(_) ->
+    ZoneName = unique_name(rrsets),
+    Www = <<"www.", ZoneName/binary>>,
+    Txt = #dns_rr{
+        name = Www, type = ?DNS_TYPE_TXT, ttl = 300, data = #dns_rrdata_txt{txt = [~"a"]}
+    },
+    Aaaa = #dns_rr{
+        name = Www,
+        type = ?DNS_TYPE_AAAA,
+        ttl = 300,
+        data = #dns_rrdata_aaaa{ip = {8193, 3512, 0, 0, 0, 0, 0, 1}}
+    },
+    ok = erldns_zone_cache:put_zone(
+        {ZoneName, ~"v1", [soa_rr(ZoneName), a_rr(Www, {192, 0, 2, 1}), Txt]}
+    ),
+    A = a_rr(Www, {192, 0, 2, 2}),
+    RRSets = [{?DNS_TYPE_A, [A]}, {?DNS_TYPE_AAAA, [Aaaa]}, {?DNS_TYPE_TXT, []}],
+    ?assertEqual(
+        ok, erldns_zone_cache:put_zone_rrsets(ZoneName, ~"v2", Www, RRSets, {?DNS_TYPE_A, 7})
+    ),
+    ?assertEqual(lists:sort([A, Aaaa]), lists:sort(erldns_zone_cache:get_records_by_name(Www))),
+    ?assertMatch(#zone{record_count = 3, version = ~"v2"}, erldns_zone_cache:lookup_zone(ZoneName)),
+    ?assertEqual(7, erldns_zone_cache:get_rrset_sync_counter(ZoneName, Www, ?DNS_TYPE_A)),
+    ?assertEqual(0, erldns_zone_cache:get_rrset_sync_counter(ZoneName, Www, ?DNS_TYPE_AAAA)),
+    ?assertEqual(
+        zone_not_found,
+        erldns_zone_cache:put_zone_rrsets(~"missing.test", ~"v1", Www, RRSets, {?DNS_TYPE_A, 1})
+    ).
+
+%% The write removes a delegation and adds a TXT RRSet. The zone is then authoritative for the name,
+%% thus the TXT RRSet must have an RRSIG. The order of the RRSets in the list must not change this.
+put_zone_rrsets_signs_after_delegation_removal(_) ->
+    Signatures = fun(Order) ->
+        ZoneName = unique_name(undelegated),
+        Sub = <<"sub.", ZoneName/binary>>,
+        put_signed_zone(ZoneName, [ns_rr(Sub)]),
+        RRSets = Order([{?DNS_TYPE_NS, []}, {?DNS_TYPE_TXT, [txt_rr(Sub)]}]),
+        Counter = {?DNS_TYPE_TXT, 1},
+        ok = erldns_zone_cache:put_zone_rrsets(ZoneName, ~"v2", Sub, RRSets, Counter),
+        ?assertMatch([_], erldns_zone_cache:get_records_by_name_and_type(Sub, ?DNS_TYPE_TXT)),
+        ?assertEqual([], erldns_zone_cache:get_records_by_name_and_type(Sub, ?DNS_TYPE_NS)),
+        signatures_covering(Sub, ?DNS_TYPE_TXT)
+    end,
+    NsFirst = fun(RRSets) -> RRSets end,
+    ?assertMatch([_], Signatures(NsFirst), "NS first"),
+    ?assertMatch([_], Signatures(fun lists:reverse/1), "TXT first").
+
+%% The write adds a delegation and its glue. The glue is not authoritative, thus it must not have an
+%% RRSIG. The order of the RRSets in the list must not change this.
+put_zone_rrsets_leaves_glue_unsigned(_) ->
+    Signatures = fun(Order) ->
+        ZoneName = unique_name(delegated),
+        Sub = <<"sub.", ZoneName/binary>>,
+        put_signed_zone(ZoneName, []),
+        RRSets = Order([{?DNS_TYPE_NS, [ns_rr(Sub)]}, {?DNS_TYPE_A, [a_rr(Sub, {192, 0, 2, 1})]}]),
+        Counter = {?DNS_TYPE_NS, 1},
+        ok = erldns_zone_cache:put_zone_rrsets(ZoneName, ~"v2", Sub, RRSets, Counter),
+        ?assertMatch([_], erldns_zone_cache:get_records_by_name_and_type(Sub, ?DNS_TYPE_A)),
+        ?assertMatch([_], erldns_zone_cache:get_records_by_name_and_type(Sub, ?DNS_TYPE_NS)),
+        signatures_covering(Sub, ?DNS_TYPE_A)
+    end,
+    NsFirst = fun(RRSets) -> RRSets end,
+    ?assertEqual([], Signatures(NsFirst), "NS first"),
+    ?assertEqual([], Signatures(fun lists:reverse/1), "A first").
+
+%% A name changed from an A RRSet to a CNAME RRSet and back has the RRSet written, and only that one
+put_zone_rrsets_replaces_one_rrset_with_another(_) ->
+    ZoneName = unique_name(replaced_rrset),
+    Www = <<"www.", ZoneName/binary>>,
+    A = a_rr(Www, {192, 0, 2, 1}),
+    Cname = #dns_rr{
+        name = Www, type = ?DNS_TYPE_CNAME, ttl = 300, data = #dns_rrdata_cname{dname = ZoneName}
+    },
+    ok = erldns_zone_cache:put_zone({ZoneName, ~"v1", [soa_rr(ZoneName), A]}),
+    Written = fun(Digest, RRSets) ->
+        ok = erldns_zone_cache:put_zone_rrsets(ZoneName, Digest, Www, RRSets, {?DNS_TYPE_A, 1}),
+        Zone = erldns_zone_cache:lookup_zone(ZoneName),
+        erldns_zone_cache:get_records_by_name_resolved(Zone, dns_domain:split(Www))
+    end,
+    ?assertEqual({exact, [Cname]}, Written(~"v2", [{?DNS_TYPE_A, []}, {?DNS_TYPE_CNAME, [Cname]}])),
+    ?assertEqual({exact, [A]}, Written(~"v3", [{?DNS_TYPE_CNAME, []}, {?DNS_TYPE_A, [A]}])),
+    ?assertMatch(#zone{record_count = 2, version = ~"v3"}, erldns_zone_cache:lookup_zone(ZoneName)).
+
+%% The second RRSet of the write cannot be signed, thus the write fails. The first RRSet must not
+%% stay in the zone, because the zone keeps its old version.
+put_zone_rrsets_failure_changes_nothing(_) ->
+    ZoneName = unique_name(failed_update),
+    Www = <<"www.", ZoneName/binary>>,
+    Old = a_rr(Www, {192, 0, 2, 1}),
+    put_signed_zone(ZoneName, [Old]),
+    Before = erldns_zone_cache:lookup_zone(ZoneName),
+    Unsignable = (txt_rr(Www))#dns_rr{data = #dns_rrdata_txt{txt = not_a_text}},
+    RRSets = [{?DNS_TYPE_A, [a_rr(Www, {192, 0, 2, 2})]}, {?DNS_TYPE_TXT, [Unsignable]}],
+    ?assertError(
+        _, erldns_zone_cache:put_zone_rrsets(ZoneName, ~"v2", Www, RRSets, {?DNS_TYPE_A, 7})
+    ),
+    ?assertEqual(Before, erldns_zone_cache:lookup_zone(ZoneName)),
+    ?assertEqual(0, erldns_zone_cache:get_rrset_sync_counter(ZoneName, Www, ?DNS_TYPE_A)),
+    ?assertEqual([Old], erldns_zone_cache:get_records_by_name_and_type(Www, ?DNS_TYPE_A)).
+
+%% A single RRSet that cannot be signed fails before any of its records is written
+put_zone_rrsets_failure_of_one_rrset_changes_nothing(_) ->
+    ZoneName = unique_name(failed_rrset),
+    Www = <<"www.", ZoneName/binary>>,
+    Old = txt_rr(Www),
+    put_signed_zone(ZoneName, [Old]),
+    Before = erldns_zone_cache:lookup_zone(ZoneName),
+    Unsignable = (txt_rr(Www))#dns_rr{data = #dns_rrdata_txt{txt = not_a_text}},
+    ?assertError(
+        _,
+        erldns_zone_cache:put_zone_rrsets(
+            ZoneName, ~"v2", Www, [{?DNS_TYPE_TXT, [Unsignable]}], {?DNS_TYPE_TXT, 7}
+        )
+    ),
+    ?assertEqual(Before, erldns_zone_cache:lookup_zone(ZoneName)),
+    ?assertEqual([Old], erldns_zone_cache:get_records_by_name_and_type(Www, ?DNS_TYPE_TXT)),
+    ?assertMatch([_], signatures_covering(Www, ?DNS_TYPE_TXT)).
+
+%% A record outside its zone, or above its apex, can never be answered: the zone loads without it
+out_of_zone_records_are_ignored(_) ->
+    ok = capture_log_reports(?FUNCTION_NAME),
+    ZoneName = unique_name(out_of_zone),
+    Www = <<"www.", ZoneName/binary>>,
+    Records = [
+        soa_rr(ZoneName),
+        a_rr(Www, {192, 0, 2, 1}),
+        ptr_rr(~"2.0.192.in-addr.arpa.", Www),
+        txt_rr(~"com.")
+    ],
+    ok = erldns_zone_cache:put_zone({ZoneName, ~"v1", Records}),
+    Zone = erldns_zone_cache:lookup_zone(ZoneName),
+    ?assertMatch(#zone{record_count = 2}, Zone),
+    ?assertMatch([_, _], erldns_zone_cache:get_zone_records(Zone)),
+    ?assertEqual([], out_of_zone_entries(Zone)),
+    ?assertMatch(
+        #{zone := ZoneName, names := [~"2.0.192.in-addr.arpa.", ~"com."]},
+        log_report(out_of_zone_records_ignored)
+    ).
+
+%% Nor are they signed, and the zone counts only the records it holds
+out_of_zone_records_are_left_unsigned(_) ->
+    ZoneName = unique_name(signed_out_of_zone),
+    put_signed_zone(ZoneName, [ptr_rr(~"2.0.192.in-addr.arpa.", ZoneName)]),
+    Zone = erldns_zone_cache:lookup_zone(ZoneName),
+    ?assertEqual([], out_of_zone_entries(Zone)),
+    ?assertEqual(Zone#zone.record_count, length(erldns_zone_cache:get_zone_records(Zone))).
+
+%% An update outside the zone writes nothing, but the zone still takes its digest
+out_of_zone_rrsets_are_ignored(_) ->
+    ok = capture_log_reports(?FUNCTION_NAME),
+    ZoneName = unique_name(out_of_zone_rrset),
+    Name = ~"2.0.192.in-addr.arpa.",
+    put_signed_zone(ZoneName, []),
+    #zone{record_count = Count} = erldns_zone_cache:lookup_zone(ZoneName),
+    Ptr = ptr_rr(Name, ZoneName),
+    ok = erldns_zone_cache:put_zone_rrset({ZoneName, ~"v2", [Ptr]}, Name, ?DNS_TYPE_PTR, 1),
+    ?assertMatch(
+        #{zone := ZoneName, rrset := Name, type := ?DNS_TYPE_PTR},
+        log_report(out_of_zone_rrset_ignored)
+    ),
+    RRSets = [{?DNS_TYPE_PTR, []}, {?DNS_TYPE_TXT, [txt_rr(Name)]}],
+    ok = erldns_zone_cache:put_zone_rrsets(ZoneName, ~"v3", Name, RRSets, {?DNS_TYPE_TXT, 1}),
+    ok = erldns_zone_cache:delete_zone_rrset(ZoneName, ~"v4", Name, ?DNS_TYPE_TXT, 2),
+    Zone = erldns_zone_cache:lookup_zone(ZoneName),
+    ?assertMatch(#zone{record_count = Count, version = ~"v4"}, Zone),
+    ?assertEqual([], out_of_zone_entries(Zone)).
+
+%% Each generation dropped, discarded, abandoned, replaced or deleted, is reported with its zone
+dropped_generations_are_reported(_) ->
+    {ok, _} = application:ensure_all_started(telemetry),
+    application:set_env(erldns, zones, #{grace_period => 0}),
+    Self = self(),
+    Report = fun(_, _, #{zone_labels := Labels, gen := Gen}, _) ->
+        Self ! {dropped, Labels, Gen}
+    end,
+    ok = telemetry:attach(?FUNCTION_NAME, [erldns, zone, drop], Report, nil),
+    ZoneName = unique_name(dropped),
+    Zone = fun(Version) -> {ZoneName, Version, [soa_rr(ZoneName)]} end,
+    ok = erldns_zone_cache:put_zone(Zone(~"v1")),
+    #zone{gen = Replaced} = erldns_zone_cache:lookup_zone(ZoneName),
+    #zone{gen = Discarded} = Staged = erldns_zone_cache:stage_zone(Zone(~"v2")),
+    ok = erldns_zone_cache:discard_zone(Staged),
+    #zone{gen = Abandoned} = stage_elsewhere(Zone(~"v3")),
+    ok = erldns_zone_cache:put_zone(Zone(~"v4")),
+    #zone{gen = Deleted} = erldns_zone_cache:lookup_zone(ZoneName),
+    erldns_zone_cache:delete_zone(ZoneName),
+    Dropped = [Discarded, Abandoned, Replaced, Deleted],
+    lists:foreach(fun(Gen) -> assert_dropped(dns_domain:split(ZoneName), Gen) end, Dropped),
+    telemetry:detach(?FUNCTION_NAME).
+
+%% Each generation must have one drop event only, although a process settles it again after the
+%% drop. A header that the cache did not make has no generation, thus it must have no drop event.
+drop_event_is_emitted_one_time(_) ->
+    {ok, _} = application:ensure_all_started(telemetry),
+    application:set_env(erldns, zones, #{grace_period => 0}),
+    Self = self(),
+    Report = fun(_, _, #{zone_labels := Labels, gen := Gen}, _) ->
+        Self ! {dropped, Labels, Gen}
+    end,
+    ok = telemetry:attach(?FUNCTION_NAME, [erldns, zone, drop], Report, nil),
+    try
+        Zone = fun(ZoneName) -> {ZoneName, ~"v1", [soa_rr(ZoneName)]} end,
+        Discarded = erldns_zone_cache:stage_zone(Zone(unique_name(discarded))),
+        ok = erldns_zone_cache:discard_zone(Discarded),
+        ok = erldns_zone_cache:discard_zone(Discarded),
+        Abandoned = stage_elsewhere(Zone(unique_name(abandoned))),
+        assert_dropped(Abandoned#zone.labels, Abandoned#zone.gen),
+        ?assertEqual({error, not_staged}, erldns_zone_cache:commit_zone(Abandoned)),
+        ReplacedName = unique_name(replaced),
+        Replaced = erldns_zone_cache:stage_zone(Zone(ReplacedName)),
+        ok = erldns_zone_cache:commit_zone(Replaced),
+        ok = erldns_zone_cache:put_zone(Zone(ReplacedName)),
+        ?assertEqual({error, not_staged}, erldns_zone_cache:commit_zone(Replaced)),
+        HandMade = erldns_zones:build_zone(unique_name(hand_made), ~"v1", [], []),
+        ?assertEqual({error, not_staged}, erldns_zone_cache:commit_zone(HandMade)),
+        ct:sleep(200),
+        %% The test already received one event of the abandoned generation
+        Counts = #{
+            discarded => count_dropped(Discarded),
+            abandoned => 1 + count_dropped(Abandoned),
+            replaced => count_dropped(Replaced),
+            hand_made => count_dropped(HandMade)
+        },
+        ?assertEqual(
+            #{discarded => 1, abandoned => 1, replaced => 1, hand_made => 0}, Counts
+        )
+    after
+        telemetry:detach(?FUNCTION_NAME)
+    end.
+
+%% A write into a dropped generation must not cause a second drop event for that generation.
+drop_event_is_emitted_one_time_after_a_write(_) ->
+    {ok, _} = application:ensure_all_started(telemetry),
+    application:set_env(erldns, zones, #{grace_period => 0}),
+    Self = self(),
+    Report = fun(_, _, #{zone_labels := Labels, gen := Gen}, _) ->
+        Self ! {dropped, Labels, Gen}
+    end,
+    ok = telemetry:attach(?FUNCTION_NAME, [erldns, zone, drop], Report, nil),
+    try
+        ZoneName = unique_name(written_after_drop),
+        Www = <<"www.", ZoneName/binary>>,
+        Staged = erldns_zone_cache:stage_zone({ZoneName, ~"v1", [soa_rr(ZoneName)]}),
+        ok = erldns_zone_cache:discard_zone(Staged),
+        A = a_rr(Www, {192, 0, 2, 1}),
+        Written = erldns_zone_cache:stage_zone_rrset(Staged, Www, ?DNS_TYPE_A, [A]),
+        ?assertEqual({error, not_staged}, erldns_zone_cache:commit_zone(Written)),
+        ct:sleep(200),
+        ?assertEqual(1, count_dropped(Staged))
+    after
+        telemetry:detach(?FUNCTION_NAME)
+    end.
+
+%% A late commit of a replaced zone can drop its records before the replacement does. The drop that
+%% the replacement scheduled must still report the generation.
+drop_event_outlives_an_early_settle(_) ->
+    {ok, _} = application:ensure_all_started(telemetry),
+    Self = self(),
+    Report = fun(_, _, #{zone_labels := Labels, gen := Gen}, _) ->
+        Self ! {dropped, Labels, Gen}
+    end,
+    ok = telemetry:attach(?FUNCTION_NAME, [erldns, zone, drop], Report, nil),
+    try
+        ZoneName = unique_name(settled_early),
+        Zone = fun(Version) -> {ZoneName, Version, [soa_rr(ZoneName)]} end,
+        application:set_env(erldns, zones, #{grace_period => 300}),
+        ok = erldns_zone_cache:put_zone(Zone(~"v1")),
+        Replaced = erldns_zone_cache:lookup_zone(ZoneName),
+        ok = erldns_zone_cache:put_zone(Zone(~"v2")),
+        application:set_env(erldns, zones, #{grace_period => 0}),
+        ?assertEqual({error, not_staged}, erldns_zone_cache:commit_zone(Replaced)),
+        ct:sleep(600),
+        ?assertEqual(1, count_dropped(Replaced))
+    after
+        telemetry:detach(?FUNCTION_NAME)
+    end.
+
+assert_dropped(ZoneLabels, Gen) ->
+    receive
+        {dropped, ZoneLabels, Gen} -> ok
+    after 1000 -> ct:fail({not_dropped, Gen})
+    end.
+
+count_dropped(#zone{labels = Labels, gen = Gen} = Zone) ->
+    receive
+        {dropped, Labels, Gen} -> 1 + count_dropped(Zone)
+    after 0 -> 0
+    end.
+
 %% Compares every lookup built on lookup_element/4 and next/2 with the select-based helpers it
 %% replaced, kept below as ref_*, over every name, ancestor and missing child of two zones written
 %% back to back, so that next/2 runs off the first one into the second, and off the table's end.
@@ -3055,10 +3852,13 @@ lookups_match_the_select_reference(_) ->
         {~"z.ent2", [ns]},
         {~"zzz", [a]}
     ],
+    %% Both names hash to the top of the generations, where the counter alone orders them.
     Zones = [
-        equiv_zone(~"equiv-one.test", Names), equiv_zone(~"equiv-two.test", lists:sublist(Names, 5))
+        equiv_zone(~"equiv-402694.test", Names),
+        equiv_zone(~"equiv-1912883.test", lists:sublist(Names, 5))
     ],
     [#zone{gen = Gen1}, #zone{gen = Gen2}] = Zones,
+    ?assertEqual([1 bsl 20 - 1, 1 bsl 20 - 1], [Gen1 bsr 39, Gen2 bsr 39]),
     %% Past the last name of the first zone lies the second; past the second, nothing.
     ?assertMatch({Gen2, _, _}, ets:next(erldns_zone_records_typed, {Gen1, [~"zzzz"], -1})),
     ?assertEqual('$end_of_table', ets:next(erldns_zone_records_typed, {Gen2, [~"zzzz"], -1})),
@@ -3268,6 +4068,73 @@ soa_rr(ZoneName) ->
 a_rr(Name, Ip) ->
     #dns_rr{name = Name, type = ?DNS_TYPE_A, ttl = 300, data = #dns_rrdata_a{ip = Ip}}.
 
+ns_rr(Name) ->
+    Data = #dns_rrdata_ns{dname = ~"ns1.example.net"},
+    #dns_rr{name = Name, type = ?DNS_TYPE_NS, ttl = 300, data = Data}.
+
+txt_rr(Name) ->
+    #dns_rr{name = Name, type = ?DNS_TYPE_TXT, ttl = 300, data = #dns_rrdata_txt{txt = [~"a"]}}.
+
+ptr_rr(Name, Target) ->
+    #dns_rr{name = Name, type = ?DNS_TYPE_PTR, ttl = 300, data = #dns_rrdata_ptr{dname = Target}}.
+
+%% The entries of a zone's generation that are not keyed by labels within the zone
+out_of_zone_entries(#zone{gen = Gen}) ->
+    Spec = [{{{Gen, '$1', '_'}, '$2'}, [{'not', {is_list, '$1'}}], ['$2']}],
+    ets:select(erldns_zone_records_typed, Spec).
+
+capture_log_reports(TestCase) ->
+    _ = logger:remove_handler(TestCase),
+    logger:add_handler(TestCase, ?MODULE, #{config => #{pid => self()}}).
+
+%% `logger_handler' callback for `capture_log_reports/1'
+log(#{msg := {report, #{what := _} = Report}}, #{config := #{pid := Pid}}) ->
+    Pid ! {log_report, Report},
+    ok;
+log(_, _) ->
+    ok.
+
+log_report(What) ->
+    receive
+        {log_report, #{what := What} = Report} -> Report
+    after 1000 -> ct:fail({no_log_report, What})
+    end.
+
+put_signed_zone(ZoneName, Records) ->
+    Keysets = erldns_zone_decoder:parse_keysets([
+        #{
+            ~"ksk" => ksk_private_key(),
+            ~"ksk_alg" => 8,
+            ~"ksk_keytag" => 37440,
+            ~"zsk" => zsk_private_key(),
+            ~"zsk_alg" => 8,
+            ~"zsk_keytag" => 49016,
+            ~"inception" => ~"2016-11-14T11:36:58Z",
+            ~"until" => ~"2017-02-12T11:36:58Z"
+        }
+    ]),
+    ok = erldns_zone_cache:put_zone({ZoneName, ~"v1", [soa_rr(ZoneName) | Records], Keysets}).
+
+signatures_covering(Name, Type) ->
+    lists:filter(
+        erldns_records:match_type_covered(Type),
+        erldns_zone_cache:get_records_by_name_and_type(Name, ?DNS_TYPE_RRSIG)
+    ).
+
+%% A zone whose www A RRSet was last written at `Counter`.
+zone_with_counted_rrset(TestCase, Counter) ->
+    ZoneName = unique_name(TestCase),
+    RRFqdn = <<"www.", ZoneName/binary>>,
+    Record = a_rr(RRFqdn, {192, 0, 2, 1}),
+    ok = erldns_zone_cache:put_zone({ZoneName, ~"v1", [soa_rr(ZoneName), Record]}),
+    ok = erldns_zone_cache:put_zone_rrset(
+        {ZoneName, ~"v1", [Record]}, RRFqdn, ?DNS_TYPE_A, Counter
+    ),
+    {ZoneName, RRFqdn}.
+
+rrset_sync_counter(ZoneName, RRFqdn) ->
+    erldns_zone_cache:get_rrset_sync_counter(ZoneName, RRFqdn, ?DNS_TYPE_A).
+
 eventually(Fun) ->
     eventually(Fun, 100).
 
@@ -3298,7 +4165,7 @@ init_supervision_tree(Config, Role) ->
     {Role, Pid}.
 
 setup_test(_Config, loader) ->
-    application:set_env(erldns, zones, #{codecs => [sample_custom_zone_codec]}),
+    application:set_env(erldns, zones, #{pipeline => ?SAMPLE_PIPELINE}),
     {ok, _} = erldns_zones:start_link();
 setup_test(Config, cache) ->
     {ok, _} = erldns_zones:start_link(),
@@ -3309,7 +4176,7 @@ setup_test(Config, cache) ->
     ?assertMatch(1, erldns_zone_loader:load_zones(LoadConfig2));
 setup_test(_Config, codec) ->
     {ok, _CachePid} = erldns_zone_cache:start_link(),
-    {ok, _CodecPid} = erldns_zone_codec:start_link(),
+    {ok, _WorkerPid} = erldns_zone_pipeline_worker:start_link(),
     case ets:info(erldns_zones_table) of
         undefined -> erlang:error(ets_table_not_found);
         _ -> ok
@@ -3637,3 +4504,66 @@ input() ->
       "sha": "10ea56ad7be9d3e6e75be3a15ef0dfabe9facafba486d74914e7baf8fb36638e"
     }
     """.
+
+run_pipes(Pipes) ->
+    run_pipes(Pipes, []).
+
+run_pipes(Pipes, Entries) ->
+    Prepared = erldns_zone_pipeline:prepare(Pipes),
+    CallOpts = #{zone_name => ~"", version => ~"", scope => zone},
+    {Decoded, _} = erldns_zone_pipeline:run(Entries, CallOpts, Prepared),
+    Decoded.
+
+decode_records(Entries) ->
+    erldns_zones:decode_records(Entries, #{zone_name => ~"example.com"}).
+
+%% A decode/2 pipe that sends what it gets to the test
+spy() ->
+    Self = self(),
+    fun(Entries, Opts) ->
+        Self ! {spied, Entries, Opts},
+        Entries
+    end.
+
+spied() ->
+    receive
+        {spied, Entries, Opts} -> {Entries, Opts}
+    after 1000 -> ct:fail(spy_not_called)
+    end.
+
+%% The reason Fun raises, after checking that none of Secrets is in it or in its stacktrace
+raised_without(Secrets, Fun) ->
+    try Fun() of
+        Result -> ct:fail({returned, Result})
+    catch
+        error:Reason:StackTrace ->
+            Raised = term_to_binary({Reason, StackTrace}),
+            [?assertEqual(nomatch, binary:match(Raised, Secret)) || Secret <- Secrets],
+            Reason
+    end.
+
+spied_opts() ->
+    {_, Opts} = spied(),
+    Opts.
+
+json_a(Name) ->
+    #{~"name" => Name, ~"type" => ~"A", ~"ttl" => 60, ~"data" => #{~"ip" => ~"192.0.2.1"}}.
+
+start_pipeline_worker(ZonesConfig) ->
+    eventually(fun() -> undefined =:= whereis(erldns_zone_pipeline_worker) end),
+    application:set_env(erldns, zones, ZonesConfig),
+    {ok, _} = erldns_zone_pipeline_worker:start_link().
+
+stop_pipeline_worker() ->
+    gen_server:stop(erldns_zone_pipeline_worker).
+
+%% An A record served everywhere, and a SAMPLE record in the given contexts
+sample_zone(Contexts) ->
+    Sample = #{
+        ~"name" => ~"s.example.com",
+        ~"type" => ~"SAMPLE",
+        ~"ttl" => 60,
+        ~"data" => #{~"dname" => ~"example.net"},
+        ~"context" => Contexts
+    },
+    #{~"name" => ~"example.com", ~"records" => [json_a(~"a.example.com"), Sample]}.

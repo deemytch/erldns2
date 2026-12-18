@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## main
 
+
 ### Added
 
 - A short configuration format for local networks: a `{defaults, ...}` block and
@@ -21,6 +22,260 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `erldns_forwarder`, a pipe that answers queries outside the local zones by
   forwarding them to upstream resolvers, in place of the
   `erldns_resolver_recursive` stub.
+
+## v13.5.3
+
+### Fixed
+
+- A partial update of a DNSKEY, CDS or CDNSKEY RRSet is signed with the key signing key of every keyset, at the time of the update. DNSKEY was signed with the zone signing key until the zone was reloaded, which made the zone bogus to validators.
+- A partial update of the DNSKEY RRSet logs an error when it holds none of the zone's key signing keys, as its signature cannot validate until the zone reloads, and a warning when it holds an algorithm that the zone does not sign with.
+
+## v13.5.2
+
+### Changed
+
+- Zones staged at the same time no longer queue on one lock of the records table.
+
+## v13.5.1
+
+### Fixed
+
+- Records whose names are outside their zone are left out, with a warning.
+- A record named above its zone's apex no longer fails the zone's load.
+
+## v13.5.0
+
+### Added
+
+- Listeners take a `min_heap_size` option for the processes that answer queries.
+- `erldns_resolver` hands later pipes what the zone holds at the query name, in `query_name_lookup`.
+
+## v13.4.0
+
+### Added
+
+- The admin API accepts port `0`. Use `ranch:get_port(erldns_admin)` to get the port.
+
+## v13.3.0
+
+### Added
+
+- `erldns_questions` emits `[erldns, pipeline, notimp]`, with the opcode, when it answers NOTIMP,
+  and `[erldns, pipeline, query_rcode]`, with the RCODE, when a query carries one. It resets that
+  RCODE to NOERROR, so every later pipe starts from NOERROR.
+
+### Fixed
+
+- `erldns_resolver` answers from NOERROR whatever RCODE the query carries. NODATA and wildcard
+  answers kept the query's RCODE, which RFC 1035 sets only in responses. A query without
+  questions gets NOERROR back too.
+- `erldns_questions` answers NOTIMP to any opcode but QUERY. `dns:decode_query/1` lets NOTIFY
+  through, and the pipeline resolved it as a standard query.
+- TCP and TLS answers over 65535 bytes, the most their 16-bit length prefix holds, are truncated
+  with TC set instead of going out with a wrapped length.
+- `[erldns, request, error]` carries `transport` again for a packet that fails decoding and for a
+  UDP worker's exception, as documented. Since v10.5.3 only the log line had it.
+- The listeners log a packet `dns:decode_query/1` rejects at warning, not error: the client got it
+  wrong, and `[erldns, request, error]` counts it. Exceptions inside a listener stay at error.
+
+## v13.2.0
+
+### Added
+
+- `erldns_edns` keeps the query's CO bit in the response, as it keeps DO.
+- `erldns_edns:compact_answers/1` tells whether a message's OPT RR sets CO.
+
+### Changed
+
+- `erldns_dnssec` answers a query that sets DO and CO (RFC 9824 §5.1) for a name a signed zone
+  lacks with NXDOMAIN, where it answered NOERROR. The NSEC with NXNAME in its bitmap still proves
+  it. Without CO, the answer stays NOERROR.
+- Requires dns_erlang 6.1, whose `#dns_optrr{}` carries the CO bit. Answers to queries with and
+  without CO are cached apart, as the bit is part of the packet cache key.
+
+## v13.1.0
+
+### Added
+
+- `erldns_zone_pipeline:get_opts/0` returns the zone pipeline's prepared options.
+- `erldns_zones:decode_with_opts/2` and `erldns_zones:decode_records_with_opts/2` also return the
+  options the zone pipes leave, so that a pipe can hand what it finds back to the caller.
+- `[erldns, zone, drop]` telemetry event, once the records of a generation of a zone are dropped.
+- `erldns_zone_cache:put_zone_rrsets/5` writes several RRSets of a name with one change of the
+  zone's header, moving the sync counter of one of them.
+
+## v13.0.1
+
+### Fixed
+
+- The JSON of a record gives its name with one final dot. A name that the zone gave with its final
+  dot had two.
+
+## v13.0.0
+
+This release moves to dns_erlang 6, replaces zone codecs with zone pipes, and answers ANY, EDNS and
+DNSSEC queries closer to their RFCs, with breaking changes throughout.
+
+### Upgrading from 12.x
+
+- Replace `dnssec:` with `dns_sec:` in code that calls dns_erlang, and follow its
+  [6.0.0 migration guide](https://github.com/dnsimple/dns_erlang/blob/v6.0.0/CHANGELOG.md#migration-guide)
+  for DNSSEC keys. The zones that dns_erlang 6 refuses are listed under Changed.
+- In a custom packet pipeline, replace `erldns_edns_max_payload_size` with `erldns_edns`, first.
+  Every dependency a pipe declares is now checked, so a pipeline that started on 12.x can fail to,
+  with an `unsatisfied_dependency` error that names the pipe and what it requires.
+- Pipes that read the query's EDNS options find them in the `query_edns_options` pipeline option,
+  and add the response's with `erldns_edns:add_option/2`.
+- Move the `codecs` of the `zones` configuration to its `pipeline` key, as zone pipes after
+  `erldns_zone_standard` (see `erldns_zone_pipeline`), and call `erldns_zones` where you called
+  `erldns_zone_codec`.
+- Recompile code that matches on `#zone{}`, which has a new `opts` field.
+- Answers from signed zones no longer set AD: `{dnssec, #{authenticated_data => true}}` sets it
+  again. ANY over UDP is answered minimally: `{minimal_any, #{udp => false}}` answers it in full.
+
+### Added
+
+- A pipe's `deps/0` can list a dependency as `{optional, Module}`: it need not be in the pipeline,
+  but must be in its place when it is.
+- `erldns_edns_nsid` identifies the server to clients that ask, with NSID (RFC 5001) and the
+  `id.server` and `hostname.bind` CH TXT queries (RFC 4892), once `{edns_nsid, #{id => Id}}` is
+  set (#390).
+- `erldns_zone_cache:put_rrset_sync_counter/4` sets an RRSet's sync counter to any value, even a
+  lower one, without touching its records.
+- The `pipeline` key of the `zones` configuration lists the pipes the records of a zone go through
+  when it is decoded, see `erldns_zone_pipeline`. A pipe's `decode_record/3` gets each record, one
+  after the other, both as it was given in JSON, keys erldns doesn't use included, and as the pipes
+  before it left it, and can keep in the options what its `decode/2` needs; `decode/2` gets all the
+  records at once, after every `decode_record/3`. `erldns_zone_context` and `erldns_zone_standard`
+  are the built-in pipes.
+- A zone pipe can implement `encode/1` to encode the records of a custom type back to JSON, as
+  `erldns_zones:encode/1,2` and the admin API do.
+- `erldns_zones:decode/2` decodes a zone as `decode/1` does, with options for the pipes of the zone
+  pipeline, and `erldns_zones:decode_records/2` decodes part of a zone, such as an RRSet, with
+  `scope` `partial`.
+- DNSSEC: zones can be signed with ML-DSA-44 keys, algorithm 18 (draft-westerbaan-dnssec-mldsa-04),
+  where `crypto` has it (OTP 28.1+ built against OpenSSL 3.5+).
+
+### Fixed
+
+- The packet cache no longer caches SERVFAIL or other errors, only NOERROR and NXDOMAIN (#393).
+- The packet cache now hits answers with additional records, such as glue for NS and MX targets.
+- The packet cache ignores the case of names, and a hit answers with the request's question, ID
+  and RD bit (#391).
+- `erldns_pipeline` now checks every dependency a pipe declares, where it only checked the last
+  of each list. A pipeline that used to start can now fail to, for example without
+  `erldns_sorter` after `erldns_resolver`, or without `erldns_questions` before `erldns_dnssec`.
+- A pipe placed between the two `erldns_packet_cache` appearances no longer passes for coming
+  before the cache: a pipe is placed by its first appearance, and its dependents may not appear
+  before it at all.
+- Responses no longer send back the EDNS options of the query, such as an empty NSID or the
+  client's cookie, nor its extended RCODE (#389).
+- Responses no longer send back other records the query carries in its additional section, and
+  REFUSED answers no longer send back its answer and authority sections.
+- A query with an EDNS version above 0 gets BADVERS and nothing else, as RFC 6891 §6.1.3 requires,
+  instead of an answer with BADVERS.
+- A TCP or TLS client that disconnects right after connecting, or during the TLS handshake, no
+  longer causes a `connection_init_failed` error log and `[erldns, request, error]` event.
+- ANY at a name matched by a wildcard CNAME is answered with the CNAME, as at a name that owns
+  one, instead of following it and answering with every record at its target.
+- A zone record that isn't a JSON object no longer fails the decode of its zone when
+  `context_options` is set: it is dropped with an `unsupported_record` warning, as it already was
+  without them.
+- A record whose `context` is `null` is served as one without a context, where it failed the decode
+  of its zone when `context_options` was set.
+- A DNSSEC keyset that misses a key fails its zone with `{invalid_keyset, MissingKeys}`, instead
+  of a `badkey` error whose logged stacktrace held the keyset and its private keys.
+- A DNSSEC key of a type erldns doesn't sign with, or that doesn't parse, `keys` that aren't a list,
+  and a JSON zone without `name` or `records` fail with `{unsupported_key, Type}`, `invalid_key`,
+  `invalid_keysets` and `{invalid_zone, Fields}`, without the private keys in the error or its
+  logged stacktrace.
+- The additional section only holds the addresses of NS and MX targets at or below the apex of the
+  zone that answers. It held those of any target another zone in the cache had records for, so a
+  zone's answers carried the records of whichever zone held the names of its nameservers and mail
+  exchangers, a zone in other hands included.
+
+### Changed
+
+- `erldns_packet_cache` requires `erldns_questions` earlier in the pipeline.
+- Answers from signed zones no longer set AD, as RFC 4035 §3.1.6 requires unless explicitly
+  configured; `{dnssec, #{authenticated_data => true}}` sets it again (#394).
+- `erldns_edns` replaces `erldns_edns_max_payload_size` and goes first in the pipeline: a pipeline
+  with `erldns_questions` before it fails to start.
+- `erldns_edns` moves the query's EDNS options to the `query_edns_options` pipeline option, a map
+  from option code to option, and pipes add the response's with `erldns_edns:add_option/2`.
+  `erldns_resolver` and `erldns_packet_cache` require `erldns_edns`.
+- Queries that only differ by their EDNS options, such as each client's cookie, share packet cache
+  entries.
+- `erldns_edns_ede` requires `erldns_edns`, and no longer adds an OPT RR to the response of a
+  query that had none, as RFC 6891 §7 forbids.
+- ANY over UDP is answered as RFC 8482 describes, with `HINFO "RFC8482" ""`, signed when the
+  query sets DO, and Extended DNS Error 21, instead of every record at the name. A CNAME or HINFO
+  RRset at the name still answers. `{minimal_any, #{udp => false}}` turns this off, `tcp => true`
+  turns it on over TCP, and `hinfo_ttl` sets the HINFO's TTL, 3600 by default (#395).
+- The packet cache keeps answers to ANY apart by transport.
+- `erldns_query_throttle` no longer throttles ANY, now answered minimally over UDP, only RRSIG
+  queries.
+- `context_options` is read when the `erldns_zones` supervisor starts, and no longer on each zone
+  decode. An `allow` that isn't a list now fails that start, where it only failed the decode of the
+  zones with a record that has a context, and so does a `context_options` that isn't a map, where
+  it was ignored.
+- The records of zone files go through the zone pipeline, so its pipes see them, and duplicate
+  records are dropped.
+- `#zone{}` has a new `opts` field, a map of per-zone settings (`erldns:zone_opts()`), empty by
+  default, so code matching on it needs recompiling. RRSet changes keep a zone's opts.
+- erldns requires dns_erlang 6, which renames `dnssec` to `dns_sec` and keeps the `public_key` of
+  a DNSKEY or CDNSKEY as its RDATA's key field, a binary, where the RSA keys of loaded zones were
+  `[E, M]`.
+- With dns_erlang 6, an SVCB or HTTPS record with `no-default-alpn` and no `alpn` fails its zone
+  (RFC 9460 §7.1.1), a DNSKEY or CDNSKEY whose RSA or DSA key the RFCs rule out is dropped, and
+  `$INCLUDE` in a zone file reads only files at or under the zone file's directory.
+- With dns_erlang 6, a number that starts a zone file line is the record's owner (RFC 1035 §5.1),
+  as in reverse zones: `1 IN PTR host.` was a PTR at the owner before it, with a TTL of 1.
+- With dns_erlang 6, a keyset whose `valid_until` is before its `inception`, or 2^31 seconds or
+  more after it (RFC 4034 §3.1.5), or whose RSA key's size the RFCs rule out, fails to store its
+  zone, where it signed RRSIGs that resolvers refuse.
+
+### Updated
+
+- RSA keys sign with the CRT's numbers, as bytes: an A record signs in 129 µs instead of 233 µs
+  with a 1024-bit key, and in 257 µs instead of 482 µs with a 1280-bit key, allocating half as
+  much (#408).
+- dns_erlang 6: UDP replies of up to three records that fit whole encode 1.1–1.3x faster, DNSKEY
+  answers with an RSA key encode 1.6x faster with 1.2x less memory, `dns_domain:to_lower/1`, run
+  on every query name, is 2.1–3.6x faster, and zone files parse 2.37–8.93x faster with
+  4.51–10.16x less memory on large zones.
+
+### Removed
+
+- `erldns_zone_codec`: its `build_zone/4`, `decode/1` and `encode/1,2` move to `erldns_zones`, and
+  its `decode_record/1` is replaced by `erldns_zones:decode_records/2`.
+- Zone codecs: the `codecs` key of the `zones` configuration, the `erldns_zone_codec` behaviour and
+  its `encoder()` and `decoder()` types, and `register_codec/1`, `register_codecs/1` and
+  `list_codecs/0`. A pipe in the `pipeline` key, after `erldns_zone_standard`, decodes the records
+  of a custom type with its `decode_record/3`, and encodes them back with its `encode/1`. A
+  configuration that still sets `codecs`, or that lists a codec in `pipeline`, fails to start.
+
+## v12.0.3
+
+### Fixed
+
+- `erldns:stop_listeners/0` also terminates suspended queries.
+
+### Changed
+
+- `erldns_listeners:reset_queues/0` also empties the async pool queue.
+
+### Updated
+
+- dns_erlang 5.1.2: ECDSA RRSIGs (algorithms 13 and 14) now validate with other resolvers.
+
+## v12.0.2
+
+### Updated
+
+- dns_erlang updated with performance improvements
+- Fixed a documentation typo for suspending pipelines
+>>>>>>> 6949817f4de6cc020d2d2f3512eee323522be6f9
 
 ## v12.0.1
 
@@ -424,7 +679,7 @@ and `[erldns, pipeline]` for pipeline processing. Similarly, logger events are t
 #### Custom parsers and encoders
 
 If you had any custom parser or encoder, you will need to update them to the new API, which unifies
-both into a single module. See `m:erldns_zone_codec` for more information on its callbacks. Note
+both into a single module. See [`erldns_zone_codec`](https://hexdocs.pm/erldns/12.0.3/erldns_zone_codec.html) for more information on its callbacks. Note
 that the `zone_to_erlang/1,2` callbacks are now `decode/1` and `zone_*/x` callbacks are now
 `encode/2`, and they all take only maps as input and output respectively.
 

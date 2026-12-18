@@ -50,9 +50,12 @@ count := non_neg_integer()
 ```erlang
 transport := udp | tcp
 kind => exit | error | throw
-reason => term()
+reason => dns:decode_error() | term()
+message => dns:message() | undefined
 stacktrace => [term()]
 ```
+A packet `dns:decode_query/1` rejects carries its `t:dns:decode_error/0` as `reason` and what was
+decoded as `message`; an exception carries `kind`, `reason` and `stacktrace`.
 
 ### `[erldns, request, timeout]`
 - Measurements:
@@ -101,6 +104,7 @@ transport := udp | tcp
 
 -define(DEFAULT_PORT, 53).
 -define(DEFAULT_IP, any).
+-define(DEFAULT_MIN_HEAP_SIZE, 650).
 
 -doc "Name of the listener, a required parameter.".
 -type name() :: atom().
@@ -144,7 +148,12 @@ It can contain the following keys:
 - `Port` is a valid port number. Default is `53`.
 - `Transport` is the transport protocol: `udp`, `tcp`, `tls`, or `standard`
     (creates both UDP and TCP). Default is `standard`.
-- `Opts` is a map of transport-specific options:
+- `Opts` is a map of options:
+    - For every transport:
+        - `min_heap_size` (optional): Minimum heap size, in words, of the processes that
+          answer queries: the UDP workers, and the process each TCP or TLS request gets. A
+          heap that holds what answering a query allocates spares those processes most of
+          their garbage collections, at the cost of memory for each. Defaults to 650 words.
     - For TCP/TLS listeners:
         - `ingress_request_timeout` (optional): Timeout in milliseconds for receiving
           a complete request packet. Defaults to 500ms.
@@ -228,6 +237,7 @@ Statistics about each listener.
 -export_type([name/0, transport/0, parallel_factor/0, config/0, stats/0]).
 
 -export([start_link/0, init/1, get_stats/0, reset_queues/0]).
+-export([min_heap_size/1]).
 
 -doc false.
 -spec start_link() -> supervisor:startlink_ret().
@@ -265,12 +275,13 @@ reset_queues() ->
 -doc "Get statistics about all listeners.".
 -spec get_stats() -> stats().
 get_stats() ->
-    Acc1 = erldns_async_pool:get_stats(),
     Children = supervisor:which_children(?MODULE),
-    lists:foldl(fun get_stats/2, Acc1, Children).
+    lists:foldl(fun get_stats/2, #{}, Children).
 
 get_stats({erldns_sch_mon, _, _, _}, Stats) ->
     Stats;
+get_stats({erldns_async_pool, _, _, _}, Stats) ->
+    maps:merge(Stats, erldns_async_pool:get_stats());
 get_stats({{ranch_embedded_sup, {?MODULE, Ref}}, _, _, _} = Child, Stats) when
     element(2, Ref) =:= tcp; element(2, Ref) =:= tls
 ->
@@ -282,7 +293,8 @@ get_stats({{_, udp}, _, _, [erldns_proto_udp_sup]} = Child, Stats) ->
 child_specs() ->
     Listeners = application:get_env(erldns, listeners, []),
     SchedMon = #{id => erldns_sch_mon, start => {erldns_sch_mon, start_link, []}, type => worker},
-    [SchedMon | lists:flatmap(fun child_spec/1, Listeners)].
+    % Started before the listeners and stopped after them: their UDP workers hand it work.
+    [SchedMon, erldns_async_pool:child_spec() | lists:flatmap(fun child_spec/1, Listeners)].
 
 -spec child_spec(config()) -> [supervisor:child_spec()].
 child_spec(Config) ->
@@ -380,6 +392,16 @@ get_transport(Config) ->
             T;
         _ ->
             error({invalid_listener, transport, Config})
+    end.
+
+-doc false.
+-spec min_heap_size(#{atom() => term()}) -> pos_integer().
+min_heap_size(Opts) ->
+    case maps:get(min_heap_size, Opts, ?DEFAULT_MIN_HEAP_SIZE) of
+        Words when is_integer(Words), Words > 0 ->
+            Words;
+        Invalid ->
+            error({invalid_option, min_heap_size, Invalid})
     end.
 
 -spec get_pfactor(config()) -> pos_integer().

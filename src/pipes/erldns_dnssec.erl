@@ -9,6 +9,20 @@ that being an authoritative (e.g. `m:erldns_resolver`) or recursive
 You also need to provide the zone keys for signing, during loading,
 see [`ZONES`](priv/zones/ZONES.md) for more details.
 
+## Configuration
+
+```erlang
+{erldns, [
+    {dnssec, #{
+        authenticated_data => false %% Set AD on answers from signed zones (default: false)
+    }}
+]}
+```
+
+RFC 4035 §3.1.6 lets an authoritative server set AD only when explicitly configured to, and only for
+zones it obtained by secure means: enable it only if zones reach erldns over an authenticated
+channel.
+
 ## Delegation points
 
 The resolver puts the delegation a response refers to in the pipeline opts as `zonecut`
@@ -74,6 +88,8 @@ the custom type should be advertised as. The mapper is registered into the pipel
 %% The zone cuts of a zone, by the labels of the delegation name.
 -type cuts() :: #{dns:labels() => true}.
 -type position() :: none | at | below.
+%% Whether a denial is of the name or of the type at it.
+-type denial() :: nxdomain | nodata.
 
 -define(NEXT_DNAME_PART, <<"\000">>).
 -define(LOG_METADATA, #{domain => [erldns, pipeline, dnssec]}).
@@ -86,7 +102,18 @@ deps() ->
 -doc "`c:erldns_pipeline:prepare/1` callback.".
 -spec prepare(erldns_pipeline:opts()) -> erldns_pipeline:opts().
 prepare(Opts) ->
-    Opts#{dnssec => false, nsec_type_mappers => maps:get(nsec_type_mappers, Opts, #{})}.
+    Opts#{
+        dnssec => false,
+        nsec_type_mappers => maps:get(nsec_type_mappers, Opts, #{}),
+        dnssec_authenticated_data => authenticated_data()
+    }.
+
+-spec authenticated_data() -> boolean().
+authenticated_data() ->
+    case application:get_env(erldns, dnssec, #{}) of
+        #{authenticated_data := Bool} when is_boolean(Bool) -> Bool;
+        _ -> false
+    end.
 
 -doc """
 Register an NSEC type mapper for the given record types into the pipeline opts.
@@ -114,14 +141,18 @@ call(
         query_labels := QLabels,
         auth_zone := #zone{} = Zone,
         zonecut := Zonecut,
-        nsec_type_mappers := Mappers
+        nsec_type_mappers := Mappers,
+        dnssec_authenticated_data := AD
     } = Opts
 ) ->
-    RequestDnssec = proplists:get_bool(dnssec, erldns_edns:get_opts(Msg)),
+    RequestDnssec = erldns_edns:dnssec_ok(Msg),
     Opts1 = Opts#{dnssec => RequestDnssec},
-    {handle(Msg, Zone, QLabels, QName, QType, Zonecut, Mappers, RequestDnssec), Opts1};
+    case RequestDnssec of
+        false -> {Msg, Opts1};
+        true -> {handle(Msg, Zone, QLabels, QName, QType, Zonecut, Mappers, AD), Opts1}
+    end;
 call(Msg, Opts) ->
-    RequestDnssec = proplists:get_bool(dnssec, erldns_edns:get_opts(Msg)),
+    RequestDnssec = erldns_edns:dnssec_ok(Msg),
     {Msg, Opts#{dnssec => RequestDnssec}}.
 
 -doc """
@@ -145,16 +176,49 @@ get_signed_records(#zone{
     #{key_rrsig_rrs => KeyRRSigRecords, zone_rrsig_rrs => ZoneRRSigRecords}.
 
 -doc """
-Get the records of a zone signed with the zone signing key.
+Get the signatures of one RRset of a zone.
 
-Same rules as `get_signed_records/1`, for one RRset: the zone cuts are looked up in the zone cache,
+Same rules as `get_signed_records/1`: the zone cuts are looked up in the zone cache,
 where the rest of the zone is.
 """.
 -spec get_signed_zone_records(erldns:zone()) -> [dns:rr()].
-get_signed_zone_records(#zone{name = ZoneName, records = Records, keysets = Keysets} = Zone) ->
+get_signed_zone_records(#zone{records = Records} = Zone) ->
+    ok = check_dnskey_rrset(Zone, Records),
     Position = rrset_position(Zone, Records),
-    ZoneRecords = [RR || RR <- Records, is_zone_record(RR), is_authoritative(Position, RR)],
-    lists:flatmap(zone_rrset_signer(ZoneName, ZoneRecords), Keysets).
+    rrsig_for_zone_rrset(Zone, [RR || RR <- Records, is_authoritative(Position, RR)]).
+
+%% Until the zone reloads, its keysets sign a DNSKEY RRset written on its own, which cannot validate
+%% without one of their KSKs, and breaks RFC 4035 §2.2 with an algorithm that they do not sign with.
+check_dnskey_rrset(
+    #zone{name = ZoneName, keysets = [_ | _] = Keysets},
+    [#dns_rr{type = ?DNS_TYPE_DNSKEY} | _] = Records
+) ->
+    Ksks = [{Tag, Alg} || #keyset{key_signing_key_tag = Tag, key_signing_alg = Alg} <- Keysets],
+    Check = fun(#dns_rr{data = #dns_rrdata_dnskey{keytag = Tag, alg = Alg}}, {HasKsk, Unsigned}) ->
+        IsKsk = lists:member({Tag, Alg}, Ksks),
+        IsSigned = lists:keymember(Alg, #keyset.zone_signing_alg, Keysets),
+        {HasKsk orelse IsKsk, [Alg || not IsSigned] ++ Unsigned}
+    end,
+    {HasKsk, Unsigned} = lists:foldl(Check, {false, []}, Records),
+    case HasKsk of
+        true ->
+            ok;
+        false ->
+            KskTags = [Tag || {Tag, _} <- Ksks],
+            Report = #{what => dnskey_rrset_without_ksk, zone => ZoneName, ksk_tags => KskTags},
+            ?LOG_ERROR(Report, ?LOG_METADATA)
+    end,
+    case lists:usort(Unsigned) of
+        [] ->
+            ok;
+        Algs ->
+            Warning = #{
+                what => dnskey_rrset_algorithm_not_signed, zone => ZoneName, algorithms => Algs
+            },
+            ?LOG_WARNING(Warning, ?LOG_METADATA)
+    end;
+check_dnskey_rrset(_, _) ->
+    ok.
 
 %% DNSKEY, CDS and CDNSKEY take the key signing key (RFC 7344 §4.1). DS is ordinary data of the
 %% parent zone and takes the zone signing key like everything else.
@@ -248,7 +312,7 @@ key_rrset_signer(ZoneName, RRs) ->
         PrivateKey = Keyset#keyset.key_signing_key,
         Inception = Keyset#keyset.inception,
         Expiration = Keyset#keyset.valid_until,
-        dnssec:sign_rr(RRs, dns_domain:to_lower(ZoneName), Keytag, Alg, PrivateKey, #{
+        dns_sec:sign_rr(RRs, dns_domain:to_lower(ZoneName), Keytag, Alg, PrivateKey, #{
             inception => Inception, expiration => Expiration
         })
     end.
@@ -267,7 +331,7 @@ zone_rrset_signer(ZoneName, RRs) ->
         PrivateKey = Keyset#keyset.zone_signing_key,
         Inception = Keyset#keyset.inception,
         Expiration = Keyset#keyset.valid_until,
-        dnssec:sign_rr(RRs, dns_domain:to_lower(ZoneName), Keytag, Alg, PrivateKey, #{
+        dns_sec:sign_rr(RRs, dns_domain:to_lower(ZoneName), Keytag, Alg, PrivateKey, #{
             inception => Inception, expiration => Expiration
         })
     end.
@@ -275,7 +339,7 @@ zone_rrset_signer(ZoneName, RRs) ->
 -doc """
 Choose the appropriate signer function based on record types.
 
-CDS and CDNSKEY records should be signed with key-signing-key, others with zone-signing-key.
+DNSKEY, CDS and CDNSKEY records should be signed with key-signing-key, others with zone-signing-key.
 """.
 -spec choose_signer_for_rrset(dns:dname(), [dns:rr()]) -> fun((erldns:keyset()) -> [dns:rr()]).
 choose_signer_for_rrset(ZoneName, RRs) ->
@@ -289,19 +353,14 @@ choose_signer_for_rrset(ZoneName, RRs) ->
 -doc """
 Check if any record in the set requires key-signing-key for RRSIG.
 
-CDS and CDNSKEY records should be signed with key-signing-key.
+DNSKEY, CDS and CDNSKEY records should be signed with key-signing-key.
 """.
 -spec requires_key_signing_key([dns:rr()]) -> boolean().
 requires_key_signing_key(RRs) ->
-    lists:any(
-        fun(#dns_rr{type = Type}) ->
-            (Type =:= ?DNS_TYPE_CDS) orelse (Type =:= ?DNS_TYPE_CDNSKEY)
-        end,
-        RRs
-    ).
+    not lists:all(fun is_zone_record/1, RRs).
 
 %%% Internal functions
--spec handle(Msg, Zone, QLabels, QName, QType, Zonecut, Mappers, RequestDnssec) -> Return when
+-spec handle(Msg, Zone, QLabels, QName, QType, Zonecut, Mappers, AD) -> Return when
     Msg :: dns:message(),
     Zone :: erldns:zone(),
     QLabels :: dns:labels(),
@@ -309,11 +368,8 @@ requires_key_signing_key(RRs) ->
     QType :: dns:type(),
     Zonecut :: erldns_resolver:zonecut(),
     Mappers :: nsec_type_mappers(),
-    RequestDnssec :: boolean(),
+    AD :: boolean(),
     Return :: dns:message().
-%% DNSSEC not requested, leave
-handle(Msg, _, _, _, _, _, _, false) ->
-    Msg;
 %% compact-denial-of-existence §3.5: Responses to explicit queries for NXNAME
 handle(Msg, _, _, _, ?DNS_TYPE_NXNAME, _, _, _) ->
     Msg#dns_message{rc = ?DNS_RCODE_FORMERR, authority = []};
@@ -329,8 +385,8 @@ handle(#dns_message{rc = RC} = Msg, _, _, _, _, _, _, _) when
 %% anything else is authoritative data and is signed as such.
 handle(Msg, Zone, _, _, _, CutLabels, _, _) when is_list(CutLabels) ->
     handle_referral(Msg, Zone, CutLabels);
-handle(Msg, Zone, QLabels, QName, QType, none, Mappers, _) ->
-    handle_authoritative(Msg, Zone, QLabels, QName, QType, Mappers).
+handle(Msg, Zone, QLabels, QName, QType, none, Mappers, AD) ->
+    handle_authoritative(Msg, Zone, QLabels, QName, QType, Mappers, AD).
 
 %% RFC 4035 §3.1.4: a referral carries the DS RRset and its RRSIG when the delegation is secure,
 %% otherwise the NSEC at the delegation name proving there is no DS. The NS RRset stays unsigned
@@ -363,37 +419,48 @@ rrsigs_for_rrset(Zone, RRs) ->
         RRSigs -> RRSigs
     end.
 
--spec handle_authoritative(Msg, Zone, QLabels, QName, QType, Mappers) -> Return when
+-spec handle_authoritative(Msg, Zone, QLabels, QName, QType, Mappers, AD) -> Return when
     Msg :: dns:message(),
     Zone :: erldns:zone(),
     QLabels :: dns:labels(),
     QName :: dns:dname(),
     QType :: dns:type(),
     Mappers :: nsec_type_mappers(),
+    AD :: boolean(),
     Return :: dns:message().
 %% No answers found, return NSEC.
-handle_authoritative(#dns_message{answers = []} = Msg, Zone, QLabels, QName, QType, Mappers) ->
+handle_authoritative(#dns_message{answers = []} = Msg, Zone, QLabels, QName, QType, Mappers, AD) ->
     #dns_message{authority = MsgAuths} = Msg,
     #zone{labels = ZLabels} = Zone,
     ApexRRSigRRs = erldns_zone_cache:get_records_by_name_and_type(Zone, ZLabels, ?DNS_TYPE_RRSIG),
     SoaRRSigRecords = maybe_get_soa_rrsig_records(ApexRRSigRRs, MsgAuths),
-    [NsecRecord | NsecRRSigRecords] = nsec_at_name(Zone, QLabels, QName, QType, Mappers),
+    {Denial, [NsecRecord | NsecRRSigRecords]} = nsec_at_name(Zone, QLabels, QName, QType, Mappers),
     Auth = lists:append([MsgAuths, [NsecRecord], SoaRRSigRecords, NsecRRSigRecords]),
-    Msg1 = Msg#dns_message{ad = true, rc = ?DNS_RCODE_NOERROR, authority = Auth},
+    Msg1 = Msg#dns_message{ad = AD, rc = denial_rcode(Msg, Denial), authority = Auth},
     Msg2 = sign_unsigned(Msg1, Zone),
     erldns_records:rewrite_soa_ttl(Msg2);
 %% Answers ready and need signing
-handle_authoritative(Msg, Zone, _, _, _, _) ->
+handle_authoritative(Msg, Zone, _, _, _, _, AD) ->
     ?LOG_DEBUG(#{what => dnssec_requested, name => Zone#zone.name}, ?LOG_METADATA),
     AnswerSignatures = find_rrsigs(Zone, Msg#dns_message.answers),
     AuthoritySignatures = find_rrsigs(Zone, Msg#dns_message.authority),
     Msg1 = Msg#dns_message{
-        ad = true,
+        ad = AD,
         answers = Msg#dns_message.answers ++ AnswerSignatures,
         authority = Msg#dns_message.authority ++ AuthoritySignatures
     },
     Msg2 = sign_unsigned(Msg1, Zone),
     erldns_records:rewrite_soa_ttl(Msg2).
+
+%% RFC 9824 §5.1: NXDOMAIN for a name that does not exist, if the query sets CO.
+-spec denial_rcode(dns:message(), denial()) -> dns:rcode().
+denial_rcode(Msg, nxdomain) ->
+    case erldns_edns:compact_answers(Msg) of
+        true -> ?DNS_RCODE_NXDOMAIN;
+        false -> ?DNS_RCODE_NOERROR
+    end;
+denial_rcode(_, nodata) ->
+    ?DNS_RCODE_NOERROR.
 
 % Find RRSIG record in Apex RRSIG records covering SOA record,
 % but only if SOA is in the Authority Section to begin with
@@ -451,21 +518,22 @@ find_unsigned_records(Records) ->
 %% there. The literal lists are in ascending type-code order (RRSIG=46 < NSEC=47 < NXNAME=128), as
 %% the bitmap requires.
 -spec nsec_at_name(erldns:zone(), dns:labels(), dns:dname(), dns:type(), nsec_type_mappers()) ->
-    [dns:rr(), ...].
+    {denial(), [dns:rr(), ...]}.
 nsec_at_name(Zone, QLabels, QName, QType, Mappers) ->
     case erldns_zone_cache:get_records_by_name_resolved(Zone, QLabels) of
         ent ->
-            sign_nsec(Zone, QName, QLabels, [?DNS_TYPE_RRSIG, ?DNS_TYPE_NSEC]);
+            {nodata, sign_nsec(Zone, QName, QLabels, [?DNS_TYPE_RRSIG, ?DNS_TYPE_NSEC])};
         nxdomain ->
-            sign_nsec(Zone, QName, QLabels, [?DNS_TYPE_RRSIG, ?DNS_TYPE_NSEC, ?DNS_TYPE_NXNAME]);
+            Types = [?DNS_TYPE_RRSIG, ?DNS_TYPE_NSEC, ?DNS_TYPE_NXNAME],
+            {nxdomain, sign_nsec(Zone, QName, QLabels, Types)};
         {_, Records} ->
             case is_delegation_point(Zone, QLabels, Records) of
                 true ->
                     Secure = lists:any(erldns_records:match_type(?DNS_TYPE_DS), Records),
-                    nsec_at_delegation(Zone, QLabels, delegation_types(Secure));
+                    {nodata, nsec_at_delegation(Zone, QLabels, delegation_types(Secure))};
                 false ->
                     Types = map_nsec_rr_types(QType, types_covered_from_records(Records), Mappers),
-                    sign_nsec(Zone, QName, QLabels, Types)
+                    {nodata, sign_nsec(Zone, QName, QLabels, Types)}
             end
     end.
 

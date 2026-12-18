@@ -22,6 +22,7 @@ all() ->
         verify_zsk_signed_alg14,
         verify_zsk_signed_alg15,
         verify_zsk_signed_alg16,
+        verify_signed_alg18,
         test_signer_selection_logic,
         test_requires_key_signing_key_function,
         find_rrsigs_deduplicates_by_name_and_type,
@@ -41,14 +42,19 @@ all() ->
         cname_into_delegation_signs_the_chain_but_not_the_ns,
         nodata_at_insecure_delegation_omits_glue_from_the_nsec,
         ds_query_at_secure_delegation_is_answered,
+        ad_is_set_only_when_configured,
         ds_query_below_a_cut_is_a_referral,
         nested_cut_refers_to_the_topmost_delegation,
         delegation_proof_is_owned_by_the_lowercased_name,
         sections_of_the_request_are_dropped,
         error_from_the_resolver_is_left_alone,
+        compact_answers_restore_nxdomain,
         delegation_nsec_ttl_follows_the_soa,
         zone_signing_skips_delegation_ns_glue_and_occluded_records,
-        rrset_signing_skips_delegation_ns_and_signs_ds
+        rrset_signing_skips_delegation_ns_and_signs_ds,
+        key_rrset_update_is_signed_by_every_ksk,
+        dnskey_rrset_update_is_checked_against_the_keysets,
+        hinfo_answering_any_is_signed
     ].
 
 -spec init_per_suite(ct_suite:ct_config()) -> ct_suite:ct_config().
@@ -61,7 +67,13 @@ end_per_suite(_Config) ->
     application:unset_env(erldns, zones),
     ok.
 
--spec init_per_testcase(ct_suite:ct_testcase(), ct_suite:ct_config()) -> ct_suite:ct_config().
+-spec init_per_testcase(ct_suite:ct_testcase(), ct_suite:ct_config()) ->
+    ct_suite:ct_config() | {skip, string()}.
+init_per_testcase(verify_signed_alg18, Config) ->
+    case lists:member(mldsa44, crypto:supports(public_keys)) of
+        true -> init_per_testcase(any, Config);
+        false -> {skip, "crypto has no ML-DSA-44: OTP 28.1+ on OpenSSL 3.5+"}
+    end;
 init_per_testcase(_, Config) ->
     FileName = filename:join([code:priv_dir(erldns), "zones/example.com.json"]),
     application:set_env(erldns, zones, #{path => FileName, strict => true}),
@@ -72,6 +84,7 @@ init_per_testcase(_, Config) ->
 end_per_testcase(_, _Config) ->
     erldns_zone_cache:delete_zone(?DELEGATION_ZONE),
     application:unset_env(erldns, zones),
+    application:unset_env(erldns, dnssec),
     ok.
 
 verify_ksk_signed(_) ->
@@ -85,7 +98,7 @@ verify_ksk_signed(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -115,7 +128,7 @@ verify_ksk_signed_alg13(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -145,7 +158,7 @@ verify_ksk_signed_alg14(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -187,7 +200,7 @@ verify_zsk_signed(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -228,7 +241,7 @@ verify_zsk_signed_alg13(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -269,7 +282,7 @@ verify_zsk_signed_alg14(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -299,7 +312,7 @@ verify_ksk_signed_alg15(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -329,7 +342,7 @@ verify_ksk_signed_alg16(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -370,7 +383,7 @@ verify_zsk_signed_alg15(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -411,7 +424,7 @@ verify_zsk_signed_alg16(_) ->
         qc = 1, anc = 1, auc = 1, questions = [Q], answers = [A], additional = [Ad]
     },
     Zone = erldns_zone_cache:get_authoritative_zone(Labels),
-    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, true),
+    Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
     ?assertMatch(
         #dns_message{
             answers =
@@ -429,6 +442,32 @@ verify_zsk_signed_alg16(_) ->
         },
         Msg1
     ).
+
+%% The zone's keys are seeds: its ZSK signs an A RRset and its KSK the CDNSKEY RRset,
+%% and both verify against its DNSKEYs
+verify_signed_alg18(_) ->
+    Name = ~"example-dnssec-18.com",
+    Labels = dns_domain:split(Name),
+    Zone = erldns_zone_cache:get_authoritative_zone(Labels),
+    DNSKeys = erldns_zone_cache:get_records_by_name_and_type(Name, ?DNS_TYPE_DNSKEY),
+    A = #dns_rr{
+        name = Name, type = ?DNS_TYPE_A, ttl = 120, data = #dns_rrdata_a{ip = {1, 2, 3, 4}}
+    },
+    CDNSKeys = erldns_zone_cache:get_records_by_name_and_type(Name, ?DNS_TYPE_CDNSKEY),
+    [
+        begin
+            Q = #dns_query{name = Name, type = QType},
+            Ad = #dns_optrr{dnssec = true},
+            Msg0 = #dns_message{qc = 1, anc = 1, questions = [Q], answers = RRs, additional = [Ad]},
+            Msg1 = erldns_dnssec:handle(Msg0, Zone, Labels, Name, QType, none, #{}, false),
+            [RRSig] = [RR || #dns_rr{type = ?DNS_TYPE_RRSIG} = RR <- Msg1#dns_message.answers],
+            ?assertMatch(#dns_rr{data = #dns_rrdata_rrsig{alg = 18, keytag = Keytag}}, RRSig),
+            ?assert(dns_sec:verify_rrsig(RRSig, RRs, DNSKeys, #{}))
+        end
+     || {QType, RRs, Keytag} <- [
+            {?DNS_TYPE_A, [A], 46639}, {?DNS_TYPE_CDNSKEY, CDNSKeys, 42929}
+        ]
+    ].
 
 %% Test the requires_key_signing_key helper function
 test_requires_key_signing_key_function(_Config) ->
@@ -657,7 +696,7 @@ nsec_signed_for_max_length_qname(_Config) ->
     },
     Zone = erldns_zone_cache:get_authoritative_zone(QLabels),
     #dns_message{authority = Authority} =
-        erldns_dnssec:handle(Msg0, Zone, QLabels, QName, QType, none, #{}, true),
+        erldns_dnssec:handle(Msg0, Zone, QLabels, QName, QType, none, #{}, false),
     Nsec = lists:keyfind(?DNS_TYPE_NSEC, #dns_rr.type, Authority),
     ?assertMatch(#dns_rr{name = QName, data = #dns_rrdata_nsec{}}, Nsec),
     ?assertMatch(
@@ -735,7 +774,9 @@ negative_answer_trims_the_soa_and_its_rrsig(_) ->
         authority = [TrimmedSoa],
         additional = [Do]
     },
-    Negative = erldns_dnssec:handle(Negative0, Zone, QLabels, QName, ?DNS_TYPE_A, none, #{}, true),
+    Negative = erldns_dnssec:handle(
+        Negative0, Zone, QLabels, QName, ?DNS_TYPE_A, none, #{}, false
+    ),
     Authority = Negative#dns_message.authority,
     ?assertMatch([#dns_rr{ttl = 86400}], lists:filter(fun erldns_records:is_soa/1, Authority)),
     ?assertMatch(
@@ -754,7 +795,7 @@ negative_answer_trims_the_soa_and_its_rrsig(_) ->
         additional = [Do]
     },
     Positive = erldns_dnssec:handle(
-        Positive0, Zone, ZoneLabels, ZoneName, ?DNS_TYPE_SOA, none, #{}, true
+        Positive0, Zone, ZoneLabels, ZoneName, ?DNS_TYPE_SOA, none, #{}, false
     ),
     Answers = Positive#dns_message.answers,
     ?assertMatch([#dns_rr{ttl = 100000}], lists:filter(fun erldns_records:is_soa/1, Answers)),
@@ -914,7 +955,7 @@ ds_query_at_secure_delegation_is_answered(_Config) ->
     Zone = put_delegation_zone(),
     Cut = in_zone(~"secure"),
     ZskTag = zsk_tag(Zone),
-    #dns_message{aa = true, ad = true, answers = Answers, authority = []} =
+    #dns_message{aa = true, ad = false, answers = Answers, authority = []} =
         resolve(Cut, ?DNS_TYPE_DS),
     ?assertMatch(
         [
@@ -925,6 +966,17 @@ ds_query_at_secure_delegation_is_answered(_Config) ->
         ],
         Answers
     ).
+
+%% RFC 4035 §3.1.6: authoritative data is reported authentic only when configured to be.
+ad_is_set_only_when_configured(_Config) ->
+    put_delegation_zone(),
+    Answer = in_zone(~"target"),
+    Denial = in_zone(~"missing"),
+    ?assertMatch(#dns_message{ad = false, answers = [_ | _]}, resolve(Answer, ?DNS_TYPE_A)),
+    ?assertMatch(#dns_message{ad = false, answers = []}, resolve(Denial, ?DNS_TYPE_A)),
+    application:set_env(erldns, dnssec, #{authenticated_data => true}),
+    ?assertMatch(#dns_message{ad = true, answers = [_ | _]}, resolve(Answer, ?DNS_TYPE_A)),
+    ?assertMatch(#dns_message{ad = true, answers = []}, resolve(Denial, ?DNS_TYPE_A)).
 
 %% A DS below a cut, be it at glue or at an occluded nested cut, is the child's to deny: the
 %% answer is the referral, not a denial signed by the parent over what it happens to store there.
@@ -1017,7 +1069,45 @@ error_from_the_resolver_is_left_alone(_Config) ->
         additional = [#dns_optrr{dnssec = true}]
     },
     ?assertEqual(
-        Msg, erldns_dnssec:handle(Msg, Zone, QLabels, QName, ?DNS_TYPE_A, none, #{}, true)
+        Msg, erldns_dnssec:handle(Msg, Zone, QLabels, QName, ?DNS_TYPE_A, none, #{}, false)
+    ).
+
+%% RFC 9824 §5.1: with CO, a name that does not exist is NXDOMAIN, the NXNAME NSEC still proving it.
+%% NODATA, an empty non-terminal and a referral stay NOERROR, and so does every denial without CO,
+%% even at a name whose only record is of type NXNAME. Without DO the pipe does nothing, and the
+%% resolver's NXDOMAIN stays.
+compact_answers_restore_nxdomain(_Config) ->
+    Host = #dns_rr{
+        name = in_zone(~"host.deep"),
+        type = ?DNS_TYPE_A,
+        ttl = 3600,
+        data = #dns_rrdata_a{ip = {192, 0, 2, 20}}
+    },
+    NxNameRecord = #dns_rr{
+        name = in_zone(~"odd"), type = ?DNS_TYPE_NXNAME, ttl = 3600, data = <<>>
+    },
+    put_delegation_zone([Host, NxNameRecord]),
+    DoCo = #dns_optrr{dnssec = true, compact_answers = true},
+    Missing = in_zone(~"missing"),
+    NxName = [?DNS_TYPE_RRSIG, ?DNS_TYPE_NSEC, ?DNS_TYPE_NXNAME],
+    #dns_message{rc = ?DNS_RCODE_NXDOMAIN, aa = true, answers = [], authority = Authority} =
+        resolve(Missing, ?DNS_TYPE_A, [], DoCo),
+    ?assertMatch(
+        [#dns_rr{name = Missing, data = #dns_rrdata_nsec{types = NxName}}],
+        [RR || #dns_rr{type = ?DNS_TYPE_NSEC} = RR <- Authority]
+    ),
+    ?assertMatch(#dns_message{rc = ?DNS_RCODE_NOERROR}, resolve(Missing, ?DNS_TYPE_A)),
+    [
+        ?assertMatch(
+            #dns_message{rc = ?DNS_RCODE_NOERROR, answers = []},
+            resolve(in_zone(Name), ?DNS_TYPE_AAAA, [], DoCo),
+            Name
+        )
+     || Name <- [~"target", ~"deep", ~"www.insecure", ~"odd"]
+    ],
+    ?assertMatch(
+        #dns_message{rc = ?DNS_RCODE_NXDOMAIN, authority = [#dns_rr{type = ?DNS_TYPE_SOA}]},
+        resolve(Missing, ?DNS_TYPE_A, [], #dns_optrr{compact_answers = true})
     ).
 
 %% RFC 4035 §2.2: an RRSIG carries the TTL of the RRset it covers. The NSEC of a delegation takes
@@ -1040,8 +1130,25 @@ delegation_nsec_ttl_follows_the_soa(_Config) ->
     ?assertEqual(600, Sig#dns_rr.ttl),
     ?assertEqual(600, Sig#dns_rr.data#dns_rrdata_rrsig.original_ttl).
 
+%% RFC 8482 §4.2: the HINFO that answers ANY is signed when the query sets DO.
+hinfo_answering_any_is_signed(_Config) ->
+    Zone = put_delegation_zone(),
+    Target = in_zone(~"target"),
+    ZskTag = zsk_tag(Zone),
+    #dns_message{answers = [HInfo, RRSig]} = resolve(Target, ?DNS_TYPE_ANY),
+    ?assertMatch(#dns_rr{name = Target, type = ?DNS_TYPE_HINFO}, HInfo),
+    ?assertMatch(
+        #dns_rr{
+            name = Target,
+            data = #dns_rrdata_rrsig{
+                type_covered = ?DNS_TYPE_HINFO, keytag = ZskTag, signers_name = ?DELEGATION_ZONE
+            }
+        },
+        RRSig
+    ).
+
 zone_signing_skips_delegation_ns_glue_and_occluded_records(_Config) ->
-    Zone = delegation_zone(),
+    Zone = delegation_zone([]),
     ZskTag = zsk_tag(Zone),
     #{zone_rrsig_rrs := ZoneSigs, key_rrsig_rrs := KeySigs} = erldns_dnssec:get_signed_records(
         Zone
@@ -1094,22 +1201,101 @@ rrset_signing_skips_delegation_ns_and_signs_ds(_Config) ->
         Sign(RRSet(?DELEGATION_ZONE, ?DNS_TYPE_NS))
     ).
 
+%% A partial update replaces a key RRset and its signatures: until the zone reloads, the DS at the
+%% parent only validates it through a KSK.
+key_rrset_update_is_signed_by_every_ksk(_Config) ->
+    #zone{keysets = Keysets0} = erldns_zone_cache:lookup_zone(~"example-dnssec0.com"),
+    #zone{keysets = Keysets13} = erldns_zone_cache:lookup_zone(~"example-dnssec-13.com"),
+    Keysets = Keysets0 ++ Keysets13,
+    KskTags = lists:sort([K#keyset.key_signing_key_tag || K <- Keysets]),
+    ?assertMatch([_, _], KskTags),
+    Zone = put_delegation_zone(),
+    ok = erldns_zone_cache:put_zone(Zone#zone{keysets = Keysets}),
+    Key = #dns_rrdata_dnskey{flags = 257, protocol = 3, alg = 13, public_key = <<1:512>>},
+    Cds = #dns_rrdata_cds{keytag = 1, alg = 13, digest_type = 2, digest = <<1:256>>},
+    [
+        begin
+            RR = #dns_rr{name = ?DELEGATION_ZONE, type = Type, ttl = 3600, data = Data},
+            ok = erldns_zone_cache:put_zone_rrset(
+                {?DELEGATION_ZONE, ~"updated", [RR]}, ?DELEGATION_ZONE, Type, 1
+            ),
+            Stored = erldns_zone_cache:get_records_by_name_and_type(
+                ?DELEGATION_ZONE, ?DNS_TYPE_RRSIG
+            ),
+            ?assertEqual({Type, KskTags}, {Type, signing_tags(Type, Stored)}),
+            #dns_message{answers = Answers} = resolve(?DELEGATION_ZONE, Type),
+            ?assertEqual({Type, KskTags}, {Type, signing_tags(Type, Answers)})
+        end
+     || {Type, Data} <- [
+            {?DNS_TYPE_DNSKEY, Key}, {?DNS_TYPE_CDNSKEY, Key}, {?DNS_TYPE_CDS, Cds}
+        ]
+    ].
+
+dnskey_rrset_update_is_checked_against_the_keysets(_Config) ->
+    ok = logger:add_handler(?FUNCTION_NAME, ?MODULE, #{config => self()}),
+    put_delegation_zone(),
+    Put = fun(ZoneNames, Counter) ->
+        Records = [
+            RR#dns_rr{name = ?DELEGATION_ZONE}
+         || Z <- ZoneNames,
+            RR <- erldns_zone_cache:get_records_by_name_and_type(Z, ?DNS_TYPE_DNSKEY)
+        ],
+        RRSet = {?DELEGATION_ZONE, ~"updated", Records},
+        ok = erldns_zone_cache:put_zone_rrset(RRSet, ?DELEGATION_ZONE, ?DNS_TYPE_DNSKEY, Counter),
+        dnskey_reports()
+    end,
+    ?assertEqual([], Put([~"example-dnssec0.com"], 1)),
+    ?assertMatch(
+        [#{what := dnskey_rrset_algorithm_not_signed, algorithms := [13]}],
+        Put([~"example-dnssec0.com", ~"example-dnssec-13.com"], 2)
+    ),
+    ?assertMatch(
+        [
+            #{what := dnskey_rrset_without_ksk, ksk_tags := [37440]},
+            #{what := dnskey_rrset_algorithm_not_signed, algorithms := [13]}
+        ],
+        Put([~"example-dnssec-13.com"], 3)
+    ),
+    logger:remove_handler(?FUNCTION_NAME).
+
+%% `logger_handler' callback, for `dnskey_rrset_update_is_checked_against_the_keysets/1'.
+log(#{msg := {report, #{what := What} = Report}}, #{config := Pid}) when
+    What =:= dnskey_rrset_without_ksk; What =:= dnskey_rrset_algorithm_not_signed
+->
+    Pid ! Report;
+log(_, _) ->
+    ok.
+
+dnskey_reports() ->
+    receive
+        #{what := _} = Report -> [Report | dnskey_reports()]
+    after 0 -> []
+    end.
+
 %% Run a question through the resolver and the signer pipes, as the pipeline would.
 resolve(QName, QType) ->
     resolve(QName, QType, []).
 
 %% The same, with records the request carries in its authority section.
 resolve(QName, QType, RequestAuthority) ->
+    resolve(QName, QType, RequestAuthority, #dns_optrr{dnssec = true}).
+
+%% The same, with the query's OPT RR.
+resolve(QName, QType, RequestAuthority, OptRR) ->
     QLabels = dns_domain:split(QName),
     Msg0 = #dns_message{
         qc = 1,
         questions = [#dns_query{name = QName, type = QType}],
         authority = RequestAuthority,
-        additional = [#dns_optrr{dnssec = true}]
+        additional = [OptRR]
     },
     Opts0 = erldns_dnssec:prepare(
         erldns_resolver:prepare(#{
-            resolved => false, query_name => QName, query_labels => QLabels, query_type => QType
+            resolved => false,
+            query_name => QName,
+            query_labels => QLabels,
+            query_type => QType,
+            transport => udp
         })
     ),
     {Msg1, Opts1} = erldns_resolver:call(Msg0, Opts0),
@@ -1117,7 +1303,11 @@ resolve(QName, QType, RequestAuthority) ->
     Msg2.
 
 put_delegation_zone() ->
-    #zone{records = Records} = Zone = delegation_zone(),
+    put_delegation_zone([]).
+
+%% The same, with more records.
+put_delegation_zone(Extra) ->
+    #zone{records = Records} = Zone = delegation_zone(Extra),
     ok = erldns_zone_cache:put_zone(Zone),
     %% Lookups go through the generation of a header read from the cache, not of one built by hand.
     (erldns_zone_cache:lookup_zone(?DELEGATION_ZONE))#zone{records = Records}.
@@ -1126,7 +1316,7 @@ put_delegation_zone() ->
 %% cut itself, hiding a CNAME and a further cut below it; an insecure one, served the same way,
 %% with glue at and below its cut; and an insecure one stored with a capital letter. Signed with
 %% the keys of example-dnssec0.com from the suite's zone file.
-delegation_zone() ->
+delegation_zone(Extra) ->
     #zone{keysets = Keysets} =
         erldns_zone_cache:get_authoritative_zone(dns_domain:split(~"example-dnssec0.com")),
     RR = fun(Name, Type, Data) -> #dns_rr{name = Name, type = Type, ttl = 3600, data = Data} end,
@@ -1163,13 +1353,20 @@ delegation_zone() ->
         RR(in_zone(~"ns1.insecure"), ?DNS_TYPE_A, #dns_rrdata_a{ip = {192, 0, 2, 100}}),
         RR(in_zone(~"Mixed"), ?DNS_TYPE_NS, #dns_rrdata_ns{dname = ~"ns1.other.example"})
     ],
-    erldns_zone_codec:build_zone(?DELEGATION_ZONE, ~"1", Records, Keysets).
+    erldns_zones:build_zone(?DELEGATION_ZONE, ~"1", Records ++ Extra, Keysets).
 
 in_zone(Prefix) ->
     <<Prefix/binary, ".", ?DELEGATION_ZONE/binary>>.
 
 zsk_tag(#zone{keysets = [#keyset{zone_signing_key_tag = Tag} | _]}) ->
     Tag.
+
+signing_tags(Type, RRs) ->
+    lists:sort([
+        Tag
+     || #dns_rr{data = #dns_rrdata_rrsig{type_covered = Covered, keytag = Tag}} <- RRs,
+        Covered =:= Type
+    ]).
 
 names_and_types(RRs) ->
     lists:sort([{Name, Type} || #dns_rr{name = Name, type = Type} <- RRs]).

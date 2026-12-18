@@ -56,6 +56,23 @@ count := 1
 zone_name := dns:dname()
 zone_labels := dns:labels()
 ```
+
+### `[erldns, zone, drop]`
+
+Emitted once the records of a generation of a zone, its `#zone.gen`, are dropped: at once for a
+staged zone discarded, or whose process exited, and once the `grace_period` has passed for a zone
+replaced or deleted. It is emitted once for a generation, even one that has no records.
+
+- Measurements:
+```erlang
+count := 1
+```
+- Metadata:
+```erlang
+zone_name := dns:dname()
+zone_labels := dns:labels()
+gen := non_neg_integer()
+```
 """.
 
 %% This module's gen_server holds three tables:
@@ -76,6 +93,10 @@ zone_labels := dns:labels()
 %% traversal will forcefully stop when it arrives at the parent zone, ensuring no resources are
 %% wasted looking for a record above the zone boundary; and a whole zone can be written under a new
 %% generation while lookups keep reading the old one, until the zone's header switches over.
+%%
+%% A generation holds the hash of the zone's labels in its top 20 bits, over a counter: unique on
+%% the node and increasing for one zone, it spreads zones staged at the same time over the table,
+%% where a counter alone has every writer queue on the lock of the table's last node.
 %%
 %% 3. `erldns_sync_counters`:
 %% Holds a counter of updates for each RR, keyed by
@@ -99,6 +120,9 @@ zone_labels := dns:labels()
 -define(DEFAULT_GRACE_PERIOD, 30000).
 %% Sorts before every RR type, which are all non-negative.
 -define(BEFORE_ANY_TYPE, -1).
+-define(GEN_COUNTER, {?MODULE, gen_counter}).
+-define(GEN_COUNTER_BITS, 39).
+-define(GEN_HASH_RANGE, (1 bsl 20)).
 
 -type generation() :: non_neg_integer().
 %% The processes that have staged a zone, each monitored once.
@@ -169,7 +193,9 @@ It can be:
     delete_zone/1,
     update_zone_records_and_digest/3,
     put_zone_rrset/4,
-    delete_zone_rrset/5
+    put_zone_rrsets/5,
+    delete_zone_rrset/5,
+    put_rrset_sync_counter/4
 ]).
 
 -export([start_link/0, init/1, handle_call/3, handle_cast/2, handle_info/2]).
@@ -576,6 +602,7 @@ used to determine if the zone requires updating.
 This function will build the necessary Zone record before inserting.
 
 The name of each record must be the fully qualified domain name (including the zone part).
+A record whose name is outside the zone is left out, with a warning.
 
 A zone already in the cache is replaced atomically: it is `commit_zone(stage_zone(Zone))`.
 
@@ -626,7 +653,7 @@ or when the calling process exits.
 stage_zone(#zone{name = Name} = Zone) ->
     NormalizedName = dns_domain:to_lower(Name),
     ZoneLabels = dns_domain:split(NormalizedName),
-    Gen = erlang:unique_integer([positive, monotonic]),
+    Gen = new_generation(ZoneLabels),
     SignedZone = sign_zone(Zone#zone{
         name = NormalizedName,
         labels = ZoneLabels,
@@ -634,17 +661,18 @@ stage_zone(#zone{name = Name} = Zone) ->
         gen = Gen
     }),
     NamedRecords = build_named_index(SignedZone#zone.records),
-    Entries = prepare_zone_records(ZoneLabels, Gen, NamedRecords),
+    {Entries, OutOfZone} = prepare_zone_records(ZoneLabels, Gen, NamedRecords),
+    Ignored = ignore_out_of_zone_records(NormalizedName, OutOfZone),
     % Nothing is written until everything that can fail has run, and the owner is watched before
     % its staging entry exists, so an owner dying at any point leaves nothing behind.
     gen_server:cast(?MODULE, {watch, self()}),
     true = ets:insert(erldns_staged_zones, {Gen, ZoneLabels, self()}),
     put_zone_records(Entries),
-    SignedZone#zone{records = []};
+    SignedZone#zone{records = [], record_count = SignedZone#zone.record_count - Ignored};
 stage_zone({Name, Sha, Records}) ->
     stage_zone({Name, Sha, Records, []});
 stage_zone({Name, Sha, Records, Keys}) ->
-    Zone = erldns_zone_codec:build_zone(Name, Sha, Records, Keys),
+    Zone = erldns_zones:build_zone(Name, Sha, Records, Keys),
     stage_zone(Zone).
 
 -doc #{group => ~"API: Mutations"}.
@@ -668,7 +696,7 @@ commit_zone(#zone{gen = Gen} = Zone) ->
 discard_zone(#zone{gen = Gen} = Zone) ->
     _ =
         case ets:take(erldns_staged_zones, Gen) of
-            [_] -> drop_generation(Gen);
+            [{Gen, ZoneLabels, _Owner}] -> drop_generation(ZoneLabels, Gen);
             [] -> settled(Zone)
         end,
     ok.
@@ -676,14 +704,13 @@ discard_zone(#zone{gen = Gen} = Zone) ->
 -doc #{group => ~"API: Mutations"}.
 -doc """
 Write an RRSet into a zone staged with `stage_zone/1`, signing it if the zone is signed.
+An RRSet whose name is outside the zone is left out, with a warning.
 
 Returns the zone's header with its record count and authority brought up to date. Unlike
 `put_zone_rrset/4`, it checks and writes no sync counter, and sets no version.
 """.
 -spec stage_zone_rrset(erldns:zone(), dns:dname(), dns:type(), [dns:rr()]) -> erldns:zone().
-stage_zone_rrset(
-    #zone{labels = ZoneLabels, gen = Gen, record_count = Count} = Zone, RRFqdn, Type, Records
-) ->
+stage_zone_rrset(#zone{labels = ZoneLabels} = Zone, RRFqdn, Type, Records) ->
     ?LOG_DEBUG(
         #{
             what => putting_rrset,
@@ -695,12 +722,30 @@ stage_zone_rrset(
         ?LOG_METADATA
     ),
     RecordLabels = dns_domain:split(dns_domain:to_lower(RRFqdn)),
+    case reduce_record_labels(ZoneLabels, RecordLabels) of
+        false ->
+            ?LOG_WARNING(
+                #{
+                    what => out_of_zone_rrset_ignored,
+                    zone => Zone#zone.name,
+                    rrset => RRFqdn,
+                    type => Type
+                },
+                ?LOG_METADATA
+            ),
+            Zone;
+        ReducedLabels ->
+            stage_zone_rrset(Zone, RecordLabels, ReducedLabels, Type, Records)
+    end.
+
+stage_zone_rrset(
+    #zone{gen = Gen, record_count = Count} = Zone, RecordLabels, ReducedLabels, Type, Records
+) ->
     SignedRRSet = sign_rrset(Zone#zone{records = Records}),
     {RRSigRecsCovering, RRSigRecsNotCovering} = partition_rrsigs(Zone, RecordLabels, Type),
     CurrentRRSetRecords = get_records_by_name_and_type(Zone, RecordLabels, Type),
     % RRSet records + RRSIG records for the type + the rest of RRSIG records for FQDN
     TypedRecords = Records ++ SignedRRSet ++ RRSigRecsNotCovering,
-    ReducedLabels = reduce_record_labels(ZoneLabels, RecordLabels),
     put_zone_records_typed_entry(Gen, ReducedLabels, TypedRecords),
     UpdatedCount =
         Count +
@@ -716,14 +761,20 @@ Returns the zone's header with its record count and authority brought up to date
 `delete_zone_rrset/5`, it checks and writes no sync counter, and sets no version.
 """.
 -spec stage_zone_rrset_deletion(erldns:zone(), dns:dname(), dns:type()) -> erldns:zone().
-stage_zone_rrset_deletion(
-    #zone{labels = ZoneLabels, gen = Gen, record_count = Count} = Zone, RRFqdn, Type
-) ->
+stage_zone_rrset_deletion(#zone{labels = ZoneLabels} = Zone, RRFqdn, Type) ->
     ?LOG_DEBUG(#{what => removing_rrset, rrset => RRFqdn, type => Type}, ?LOG_METADATA),
     RecordLabels = dns_domain:split(dns_domain:to_lower(RRFqdn)),
+    case reduce_record_labels(ZoneLabels, RecordLabels) of
+        % Nothing outside the zone was written, so there is nothing to remove
+        false -> Zone;
+        ReducedLabels -> stage_zone_rrset_deletion(Zone, RecordLabels, ReducedLabels, Type)
+    end.
+
+stage_zone_rrset_deletion(
+    #zone{gen = Gen, record_count = Count} = Zone, RecordLabels, ReducedLabels, Type
+) ->
     CurrentRRSetRecords = get_records_by_name_and_type(Zone, RecordLabels, Type),
     {RRSigsCovering, RRSigsNotCovering} = partition_rrsigs(Zone, RecordLabels, Type),
-    ReducedLabels = reduce_record_labels(ZoneLabels, RecordLabels),
     pattern_zone_dname_type_delete(Gen, ReducedLabels, Type),
     % Don't put an empty RRSIG in the cache
     case RRSigsNotCovering of
@@ -775,6 +826,73 @@ put_zone_rrset({ZoneName, Digest, Records} = RRSet, RRFqdn, Type, Counter) ->
         zone_not_found ->
             zone_not_found
     end.
+
+-doc #{group => ~"API: Mutations"}.
+-doc """
+Write several RRSets of a name into a zone, as `put_zone_rrset/4` does one, an RRSet with no records
+being removed.
+
+The zone's header changes once, with the digest, and only the sync counter of `Type` is set to
+`Counter`, so that a later update of one of the other RRSets still applies. The RRSets are written
+one after another, as separate calls would write them, so a lookup meanwhile can find some of them
+written and others not: the NS RRSet goes first, then the RRSets with records, then those removed.
+When an RRSet fails, the name gets back the records it had and the error is raised.
+""".
+-spec put_zone_rrsets(ZoneName, Digest, RRFqdn, RRSets, {Type, Counter}) -> ok | zone_not_found when
+    ZoneName :: dns:dname(),
+    Digest :: erldns_zones:version(),
+    RRFqdn :: dns:dname(),
+    RRSets :: [{dns:type(), [dns:rr()]}],
+    Type :: dns:type(),
+    Counter :: integer().
+put_zone_rrsets(ZoneName, Digest, RRFqdn, RRSets, {Type, Counter}) ->
+    ZQLabels = dns_domain:split(dns_domain:to_lower(ZoneName)),
+    case find_zone_in_cache(ZQLabels) of
+        #zone{} = Zone ->
+            Updated = stage_zone_rrsets(Zone, RRFqdn, RRSets),
+            case replace_zone(Zone, Updated#zone{version = Digest}) of
+                true ->
+                    RecordLabels = dns_domain:split(dns_domain:to_lower(RRFqdn)),
+                    write_rrset_sync_counter(ZQLabels, RecordLabels, Type, Counter),
+                    ok;
+                false ->
+                    put_zone_rrsets(ZoneName, Digest, RRFqdn, RRSets, {Type, Counter})
+            end;
+        zone_not_found ->
+            zone_not_found
+    end.
+
+%% One RRSet is signed before any of its records is written, so a failure leaves nothing to undo
+stage_zone_rrsets(Zone, RRFqdn, [RRSet]) ->
+    stage_rrset(Zone, RRFqdn, RRSet);
+%% The header is swapped only once every RRSet is written, so an RRSet that fails gives the name
+%% back the records it had: the RRSets written and its RRSIG records, the only ones a write changes
+stage_zone_rrsets(#zone{labels = ZoneLabels, gen = Gen} = Zone, RRFqdn, RRSets) ->
+    RecordLabels = dns_domain:split(dns_domain:to_lower(RRFqdn)),
+    ReducedLabels = reduce_record_labels(ZoneLabels, RecordLabels),
+    Types = lists:usort([?DNS_TYPE_RRSIG | [Type || {Type, _Records} <- RRSets]]),
+    Keys = [{Gen, ReducedLabels, Type} || Type <- Types],
+    Before = lists:append([ets:lookup(erldns_zone_records_typed, Key) || Key <- Keys]),
+    try
+        lists:foldl(fun(RRSet, Acc) -> stage_rrset(Acc, RRFqdn, RRSet) end, Zone, ordered(RRSets))
+    catch
+        Class:Reason:Stacktrace ->
+            [ets:delete(erldns_zone_records_typed, Key) || Key <- Keys],
+            ets:insert(erldns_zone_records_typed, Before),
+            erlang:raise(Class, Reason, Stacktrace)
+    end.
+
+%% NS goes first, so that the others are signed as the cut it leaves requires, then the RRSets with
+%% records, so that a lookup meanwhile finds the name
+ordered(RRSets) ->
+    {NS, Others} = lists:partition(fun({Type, _Records}) -> Type =:= ?DNS_TYPE_NS end, RRSets),
+    {Removed, Written} = lists:partition(fun({_Type, Records}) -> Records =:= [] end, Others),
+    NS ++ Written ++ Removed.
+
+stage_rrset(Zone, RRFqdn, {Type, []}) ->
+    stage_zone_rrset_deletion(Zone, RRFqdn, Type);
+stage_rrset(Zone, RRFqdn, {Type, Records}) ->
+    stage_zone_rrset(Zone, RRFqdn, Type, Records).
 
 -doc #{group => ~"API: Mutations"}.
 -doc """
@@ -838,6 +956,29 @@ delete_zone_rrset(ZoneName, Digest, RRFqdn, Type, Counter) ->
     end.
 
 -doc #{group => ~"API: Mutations"}.
+-doc """
+Set an RRSet's sync counter to `Counter`, whatever it held, and leave its records as they are.
+
+`put_zone_rrset/4` sets the counter only along with the RRSet's records, and `delete_zone_rrset/5`
+declines a deletion below it. This is for a caller whose source of updates has gone back to a lower
+counter, and that has brought the RRSet's records in line by other means, such as by fetching the
+whole zone. Lowering the counter also lets through a late update that the higher one would have
+declined.
+""".
+-spec put_rrset_sync_counter(
+    dns:dname() | dns:labels(), dns:dname() | dns:labels(), dns:type(), integer()
+) -> ok.
+put_rrset_sync_counter(ZoneName, RRFqdn, Type, Counter) when is_binary(ZoneName) ->
+    ZoneNameLabels = dns_domain:split(dns_domain:to_lower(ZoneName)),
+    put_rrset_sync_counter(ZoneNameLabels, RRFqdn, Type, Counter);
+put_rrset_sync_counter(ZoneNameLabels, RRFqdn, Type, Counter) when is_binary(RRFqdn) ->
+    RRFqdnLabels = dns_domain:split(dns_domain:to_lower(RRFqdn)),
+    put_rrset_sync_counter(ZoneNameLabels, RRFqdnLabels, Type, Counter);
+put_rrset_sync_counter(ZoneNameLabels, RRFqdnLabels, Type, Counter) ->
+    write_rrset_sync_counter(ZoneNameLabels, RRFqdnLabels, Type, Counter),
+    ok.
+
+-doc #{group => ~"API: Mutations"}.
 -doc "Given a zone name, list of records, and a digest, update the zone metadata in cache.".
 -spec update_zone_records_and_digest(dns:labels(), non_neg_integer(), erldns_zones:version()) ->
     ok | zone_not_found.
@@ -863,7 +1004,7 @@ publish_staged(#zone{name = Name, labels = ZoneLabels, gen = Gen} = Zone) ->
                 #{what => zone_replaced, zone => Name, records_replaced => Count},
                 ?LOG_METADATA
             ),
-            retire_generation(Replaced);
+            retire_generation(ZoneLabels, Replaced);
         _ ->
             ok
     end,
@@ -872,16 +1013,15 @@ publish_staged(#zone{name = Name, labels = ZoneLabels, gen = Gen} = Zone) ->
     ok.
 
 %% A generation whose staging entry is gone was published, or dropped. One that no header names now
-%% was dropped, or replaced while lookups may still be reading it, so it is dropped once the grace
-%% period has passed, as a replaced one is. That also drops records written into a dropped one
-%% since: nothing can publish it any more.
+%% was dropped or replaced, and whatever did that reports its drop: what is left are records written
+%% into it since, which nothing can publish any more, dropped once the grace period has passed.
 -spec settled(erldns:zone()) -> ok | {error, not_staged}.
 settled(#zone{labels = ZoneLabels, gen = Gen}) ->
     case ets:lookup_element(erldns_zones_table, ZoneLabels, #zone.gen, none) of
         Gen ->
             ok;
         _ ->
-            retire_generation(Gen),
+            erlang:send_after(grace_period(), ?MODULE, {delete_records, Gen}),
             {error, not_staged}
     end.
 
@@ -910,7 +1050,7 @@ unpublish(ZoneLabels) ->
             case
                 ets:select_delete(erldns_zones_table, [{match_zone(ZoneLabels, Gen), [], [true]}])
             of
-                1 -> retire_generation(Gen);
+                1 -> retire_generation(ZoneLabels, Gen);
                 0 -> unpublish(ZoneLabels)
             end
     end.
@@ -932,29 +1072,50 @@ match_zone(ZoneLabels, Gen) ->
 with_authority(#zone{labels = ZoneLabels} = Zone) ->
     Zone#zone{authority = get_records_by_name_and_type(Zone, ZoneLabels, ?DNS_TYPE_SOA)}.
 
--spec retire_generation(generation()) -> ok.
-retire_generation(Gen) ->
-    erlang:send_after(grace_period(), ?MODULE, {drop_generation, Gen}),
+-spec retire_generation(dns:labels(), generation()) -> ok.
+retire_generation(ZoneLabels, Gen) ->
+    erlang:send_after(grace_period(), ?MODULE, {drop_generation, ZoneLabels, Gen}),
     ok.
 
 -spec grace_period() -> non_neg_integer().
 grace_period() ->
     maps:get(grace_period, application:get_env(erldns, zones, #{}), ?DEFAULT_GRACE_PERIOD).
 
-%% expects name to be already normalized
+%% expects name to be already normalized; names outside the zone are handed back apart
 -spec prepare_zone_records(dns:labels(), generation(), #{dns:dname() => [dns:rr()]}) ->
-    [{{generation(), dns:labels(), dns:type()}, [dns:rr()]}].
+    {[{{generation(), dns:labels(), dns:type()}, [dns:rr()]}], #{dns:dname() => [dns:rr()]}}.
 prepare_zone_records(ZoneLabels, Gen, RecordsByName) ->
-    lists:flatmap(
-        fun({Fqdn, Records}) ->
-            ReducedLabels = reduce_record_labels(ZoneLabels, dns_domain:split(Fqdn)),
-            [
-                {{Gen, ReducedLabels, Type}, RRSet}
-             || Type := RRSet <- build_typed_index(Records)
-            ]
+    maps:fold(
+        fun(Fqdn, Records, {Entries, OutOfZone}) ->
+            case reduce_record_labels(ZoneLabels, dns_domain:split(Fqdn)) of
+                false ->
+                    {Entries, OutOfZone#{Fqdn => Records}};
+                ReducedLabels ->
+                    Typed = [
+                        {{Gen, ReducedLabels, Type}, RRSet}
+                     || Type := RRSet <- build_typed_index(Records)
+                    ],
+                    {Typed ++ Entries, OutOfZone}
+            end
         end,
-        maps:to_list(RecordsByName)
+        {[], #{}},
+        RecordsByName
     ).
+
+%% No query can reach a record outside the zone, so it is left out, as BIND does
+-spec ignore_out_of_zone_records(dns:dname(), #{dns:dname() => [dns:rr()]}) -> non_neg_integer().
+ignore_out_of_zone_records(_, OutOfZone) when map_size(OutOfZone) =:= 0 ->
+    0;
+ignore_out_of_zone_records(ZoneName, OutOfZone) ->
+    ?LOG_WARNING(
+        #{
+            what => out_of_zone_records_ignored,
+            zone => ZoneName,
+            names => lists:sort(maps:keys(OutOfZone))
+        },
+        ?LOG_METADATA
+    ),
+    lists:sum([length(Records) || _ := Records <- OutOfZone]).
 
 %% One insert per entry rather than one for the list: an insert is isolated, and holding the table
 %% for a whole large zone would stall every lookup on the node.
@@ -1062,8 +1223,7 @@ get_records_resolved_wildcard_1(Gen, RecordLabels, Type) ->
             end
     end.
 
-%% record paths shall not cross the zone boundary,
-%% hence we can cut the zone labels from the record labels
+%% Cuts the zone labels from the record labels, or gives false for a name outside the zone
 reduce_record_labels(ZoneLabels, RecordLabels) when is_list(ZoneLabels), is_list(RecordLabels) ->
     match_labels(lists:reverse(ZoneLabels), lists:reverse(RecordLabels)).
 
@@ -1076,7 +1236,7 @@ match_labels([], Rest) ->
     Rest;
 match_labels([Label | ZoneLabels], [Label | RecordLabels]) ->
     match_labels(ZoneLabels, RecordLabels);
-match_labels([_ | _], [_ | _]) ->
+match_labels([_ | _], _) ->
     false.
 
 %% expects name to be already normalized
@@ -1268,14 +1428,25 @@ drop_abandoned({Gen, ZoneLabels}) ->
                 #{what => staged_zone_dropped, zone => dns_domain:join(ZoneLabels, fqdn)},
                 ?LOG_METADATA
             ),
-            drop_generation(Gen);
+            drop_generation(ZoneLabels, Gen);
         [] ->
             ok
     end.
 
-drop_generation(Gen) ->
+%% Only what took the staging entry, swapped the header out or removed it drops a generation, so the
+%% drop is reported once, whatever a settle has deleted before.
+-spec drop_generation(dns:labels(), generation()) -> ok.
+drop_generation(ZoneLabels, Gen) ->
+    delete_records(Gen),
+    ZoneName = dns_domain:join(ZoneLabels, fqdn),
+    Metadata = #{zone_name => ZoneName, zone_labels => ZoneLabels, gen => Gen},
+    telemetry:execute([erldns, zone, drop], #{count => 1}, Metadata).
+
+-spec delete_records(generation()) -> ok.
+delete_records(Gen) ->
     Pattern = {{{Gen, '_', '_'}, '_'}, [], [true]},
-    ets:select_delete(erldns_zone_records_typed, [Pattern]).
+    _ = ets:select_delete(erldns_zone_records_typed, [Pattern]),
+    ok.
 
 delete_zone_sync_counters(ZoneLabels) ->
     Pattern = {{{ZoneLabels, '_', '_'}, '_'}, [], [true]},
@@ -1289,6 +1460,7 @@ start_link() ->
 -doc false.
 -spec init(noargs) -> {ok, owners()}.
 init(noargs) ->
+    ensure_gen_counter(),
     create_ets_table(erldns_zones_table, set, #zone.labels),
     create_ets_table(erldns_zone_records_typed, ordered_set),
     create_ets_table(erldns_sync_counters, set),
@@ -1314,8 +1486,11 @@ handle_cast(Cast, State) ->
 
 -doc false.
 -spec handle_info(dynamic(), owners()) -> {noreply, owners()}.
-handle_info({drop_generation, Gen}, State) ->
-    drop_generation(Gen),
+handle_info({drop_generation, ZoneLabels, Gen}, State) ->
+    drop_generation(ZoneLabels, Gen),
+    {noreply, State};
+handle_info({delete_records, Gen}, State) ->
+    delete_records(Gen),
     {noreply, State};
 handle_info({'DOWN', _Ref, process, Owner, _Reason}, Owners) ->
     Staged = ets:select(erldns_staged_zones, [{{'$1', '$2', Owner}, [], [{{'$1', '$2'}}]}]),
@@ -1324,6 +1499,21 @@ handle_info({'DOWN', _Ref, process, Owner, _Reason}, Owners) ->
 handle_info(Info, State) ->
     ?LOG_INFO(#{what => unexpected_info, info => Info}, ?LOG_METADATA),
     {noreply, State}.
+
+%% 20 bits of hash and 39 of counter keep a generation a small integer on a 64-bit node.
+-spec new_generation(dns:labels()) -> generation().
+new_generation(ZoneLabels) ->
+    Count = atomics:add_get(persistent_term:get(?GEN_COUNTER), 1, 1),
+    (erlang:phash2(ZoneLabels, ?GEN_HASH_RANGE) bsl ?GEN_COUNTER_BITS) + Count.
+
+%% Kept across restarts of this process, so a node never hands out a generation twice: what others
+%% keep by generation can outlive these tables.
+-spec ensure_gen_counter() -> ok.
+ensure_gen_counter() ->
+    case persistent_term:get(?GEN_COUNTER, undefined) of
+        undefined -> persistent_term:put(?GEN_COUNTER, atomics:new(1, [{signed, false}]));
+        _ -> ok
+    end.
 
 -spec create_ets_table(atom(), ets:table_type()) -> ok.
 create_ets_table(TableName, Type) ->

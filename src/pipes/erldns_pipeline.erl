@@ -13,8 +13,8 @@ be injected as a new pipe handler in the right order.
 
 The following are enabled by default, see their documentation for details:
 
+- `m:erldns_edns`
 - `m:erldns_questions`
-- `m:erldns_edns_max_payload_size`
 - `m:erldns_query_throttle`
 - `m:erldns_packet_cache`
 - `m:erldns_resolver_recursive`
@@ -23,6 +23,13 @@ The following are enabled by default, see their documentation for details:
 - `m:erldns_sorter`
 - `m:erldns_section_counter`
 - `m:erldns_empty_verification`
+
+## Optional pipes
+
+The following can be added, see their documentation for where:
+
+- `m:erldns_edns_ede`
+- `m:erldns_edns_nsid`
 
 ## Types of pipelines
 
@@ -94,8 +101,8 @@ Pool behaviour:
 ```erlang
 {erldns, [
     {packet_pipeline, [
+        erldns_edns,
         erldns_questions,
-        erldns_edns_max_payload_size,
         erldns_query_throttle,
         erldns_packet_cache,
         erldns_resolver_recursive,
@@ -270,8 +277,15 @@ The dependencies of a pipe module.
 Contains the following keys:
 - `prerequisites` is a list of module pipes that must appear earlier in the pipeline
 - `dependents` is a list of module pipes that must appear later in the pipeline
+
+A pipe that appears more than once is placed by its first appearance, so a dependent may not appear
+before it at all. A dependency given as `{optional, Module}` doesn't need to be in the pipeline, but
+must be in its place when it is.
 """.
--type deps() :: #{prerequisites => [module()], dependents => [module()]}.
+-type deps() :: #{prerequisites => [dependency()], dependents => [dependency()]}.
+
+-doc "A pipe that another needs, or `{optional, Module}` for one it only needs in order.".
+-type dependency() :: module() | {optional, module()}.
 
 -doc """
 A pipe in the pipeline, either a module or a function.
@@ -298,6 +312,7 @@ It is either the function from `t:pipe/0` or the function `fun Module:call/2`.
     pipeline/0,
     opts/0,
     deps/0,
+    dependency/0,
     return/0,
     result/0,
     continuation/0
@@ -324,8 +339,9 @@ Trigger the pipeline at run-time. See `t:return/0` for details.
 -doc """
 Declare dependencies on other pipes.
 
-This pipe will only work correctly if the listed pipes appear earlier in the pipeline configuration.
-The pipeline will fail to start if dependencies are not satisfied.
+This pipe will only work correctly if its prerequisites appear earlier in the pipeline
+configuration and its dependents later, see `t:deps/0`. The pipeline will fail to start if
+dependencies are not satisfied.
 
 Example:
 ```erlang
@@ -359,8 +375,8 @@ deps() ->
 -endif.
 
 -define(DEFAULT_PACKET_PIPELINE, [
+    erldns_edns,
     erldns_questions,
-    erldns_edns_max_payload_size,
     erldns_query_throttle,
     erldns_packet_cache,
     erldns_resolver_recursive,
@@ -587,8 +603,7 @@ init(noargs) ->
             worker(erldns_packet_cache),
             worker(erldns_forwarder),
             worker(erldns_query_throttle),
-            worker(erldns_pipeline_worker),
-            erldns_async_pool:child_spec()
+            worker(erldns_pipeline_worker)
         ],
     {ok, {SupFlags, Children}}.
 
@@ -603,7 +618,7 @@ worker(Name, Module, Args) ->
 get_pipeline() ->
     persistent_term:get(?MODULE).
 
--doc "Get main pipeline".
+-doc "Get a named pipeline".
 -spec get_pipeline(term()) -> {pipeline(), opts()}.
 get_pipeline(PipelineName) ->
     persistent_term:get(PipelineName).
@@ -618,7 +633,7 @@ store_pipeline() ->
 Validate dependencies and prepare all pipes.
 
 For each pipe, checks if it exports `c:deps/0`, and if so, validates that
-all dependencies appear earlier in the pipeline.
+all dependencies are in their place in the pipeline.
 """.
 -spec validate_and_prepare([pipe()]) -> {pipeline(), opts()}.
 validate_and_prepare(Pipes) ->
@@ -669,7 +684,7 @@ ensure_dependencies(Module, OriginalPipes) ->
     case erlang:function_exported(Module, deps, 0) of
         true ->
             Deps = Module:deps(),
-            validate_deps_satisfied(Module, OriginalPipes, Deps);
+            erldns_pipe_deps:check(Module, Deps, OriginalPipes);
         false ->
             ok
     end.
@@ -682,38 +697,6 @@ maybe_prepare(Module, Opts) ->
         Opts1 when is_map(Opts1) -> {enabled, Opts1};
         _Other -> {error, {module_init_returned_non_map, Module}}
     end.
-
--doc "Validate that all declared dependencies appear earlier in the pipeline.".
--spec validate_deps_satisfied(atom(), [pipe()], deps()) -> ok | {error, dynamic()}.
-validate_deps_satisfied(Module, OriginalPipes, Deps) ->
-    % "Before" can only be empty if the module is the first in the pipeline
-    % "After" can only be empty if the module was never in the pipeline,
-    % which is impossible, otherwise "After" always starts with the module itself
-    {ModulesDefinedBefore, [Module | ModulesDefinedAfter]} =
-        lists:splitwith(fun(P) -> P =/= Module end, OriginalPipes),
-    Prerequisites = maps:get(prerequisites, Deps, []),
-    Dependents = maps:get(dependents, Deps, []),
-    DepHint = ~"Prerequisite must appear earlier in pipeline",
-    PreHint = ~"Dependent must appear later in pipeline",
-    PreSafisfied = ensure_satisfied(Module, ModulesDefinedBefore, PreHint, Prerequisites),
-    DepSafisfied = ensure_satisfied(Module, ModulesDefinedAfter, DepHint, Dependents),
-    case {PreSafisfied, DepSafisfied} of
-        {true, true} -> ok;
-        {{error, Reason}, _} -> {error, Reason};
-        {_, {error, Reason}} -> {error, Reason}
-    end.
-
-ensure_satisfied(Module, ModulesDefinedBefore, Hint, List) ->
-    Fun = fun(Requires, _) ->
-        lists:member(Requires, ModulesDefinedBefore) orelse
-            {error,
-                {unsatisfied_dependency, #{
-                    pipe => Module,
-                    requires => Requires,
-                    hint => Hint
-                }}}
-    end,
-    lists:foldl(Fun, true, List).
 
 def_opts() ->
     #{

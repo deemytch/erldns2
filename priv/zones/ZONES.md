@@ -18,7 +18,7 @@ A JSON zone file contains an array of 1 or more zones. Each zone has a name and 
 
 ### Zonefile Format
 
-Zonefiles follow the standard DNS zonefile format as defined in RFC 1035 and RFC 3597. Unknown record types are represented using the RFC3597 `TYPE<number>` format with hex-encoded data. Custom codecs can be used to handle these unknown types, similar to JSON format.
+Zonefiles follow the standard DNS zonefile format as defined in RFC 1035 and RFC 3597. Unknown record types are represented using the RFC3597 `TYPE<number>` format with hex-encoded data. Their records go through the zone pipeline like those of JSON zones, already decoded.
 
 The format can be configured in `erldns.config`:
 
@@ -26,8 +26,7 @@ The format can be configured in `erldns.config`:
 {erldns, [
     {zones, #{
         path => "priv/zones",
-        format => zonefile,  % or json (default), or auto
-        codecs => [sample_custom_zone_codec]
+        format => zonefile  % or json (default), or auto
     }},
 ]}
 ```
@@ -54,6 +53,8 @@ Note that these strings are opaque to `erldns`, and you can use any string you w
 
 `match_empty` means if a record with an empty context should match by default.
 
+The `erldns_zone_context` pipe applies them. When the `pipeline` key of the `zones` configuration is set, it goes first in it.
+
 ### DNSSEC keys
 
 A zone can also declare a set of keys, as stated in the example below. In such case, records will be
@@ -66,8 +67,10 @@ Supported DNSSEC algorithms:
 - ECDSA P-384 (algorithm 14, ECDSAP384SHA384)
 - Ed25519 (algorithm 15)
 - Ed448 (algorithm 16)
+- ML-DSA-44 (algorithm 18, MLDSA44), following draft-westerbaan-dnssec-mldsa-04, which may still
+  change. Signing needs OTP 28.1+ built against OpenSSL 3.5+.
 
-Private keys must be provided in PEM format. For Ed25519 and Ed448, use `-----BEGIN PRIVATE KEY-----` format.
+Private keys must be provided in PEM format. For Ed25519, Ed448 and ML-DSA-44, use `-----BEGIN PRIVATE KEY-----` format. An ML-DSA-44 key may hold its seed, or its seed and expanded key as `openssl genpkey` writes it; OTP's `public_key` can't read one that holds only the expanded key.
 
 ### Example
 

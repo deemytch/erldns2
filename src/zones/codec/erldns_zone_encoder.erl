@@ -8,7 +8,10 @@
 
 -export([encode/3]).
 
--spec encode(erldns:zone(), #{atom() => dynamic()}, [erldns_zone_codec:encoder()]) ->
+-type encoder() :: fun((dns:rr()) -> not_implemented | json:encode_value()).
+-export_type([encoder/0]).
+
+-spec encode(erldns:zone(), #{atom() => dynamic()}, [encoder()]) ->
     not_implemented | json:encode_value().
 encode(Zone, #{mode := zone_records_to_json}, Encoders) ->
     encode_zone_records_to_json(Zone, Encoders);
@@ -63,12 +66,11 @@ encode_record(
     case Encoded of
         <<"\\#", _/binary>> ->
             %% dns_zone:encode_rdata/2 falls back to RFC 3597 \# length hex for unknown type
-            ?LOG_WARNING(#{what => unable_to_encode_record, record => Record}, ?LOG_METADATA),
             try_custom_encoders(Record, Encoders);
         _ ->
             [
                 #{
-                    ~"name" => erlang:iolist_to_binary(io_lib:format("~s.", [Name])),
+                    ~"name" => fqdn(Name),
                     ~"type" => dns_names:type_name(Type),
                     ~"ttl" => Ttl,
                     ~"content" => Encoded
@@ -76,7 +78,12 @@ encode_record(
             ]
     end.
 
-try_custom_encoders(_, []) ->
+%% A zone may give a record's name with its final dot or without
+fqdn(Name) ->
+    dns_domain:join(dns_domain:split(Name), fqdn).
+
+try_custom_encoders(Record, []) ->
+    ?LOG_WARNING(#{what => unable_to_encode_record, record => Record}, ?LOG_METADATA),
     [];
 try_custom_encoders(Record, [Encoder | Rest]) ->
     case Encoder(Record) of

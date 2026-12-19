@@ -28,7 +28,8 @@ groups() ->
             network_is_derived_from_hosts,
             bad_input_is_reported,
             file_is_consulted,
-            inline_defaults_override_the_file
+            inline_defaults_override_the_file,
+            subnets_and_includes_are_expanded
         ]},
         {zones, [parallel], [
             forward_zone_has_apex_and_hosts,
@@ -39,7 +40,8 @@ groups() ->
         {server, [], [
             zones_are_served,
             native_zone_wins_over_generated,
-            reload_picks_up_changes
+            reload_picks_up_changes,
+            dropped_in_hosts_are_picked_up
         ]}
     ].
 
@@ -51,8 +53,10 @@ init_per_suite(Config) ->
 end_per_suite(_) ->
     ok.
 
-init_per_group(server, Config) ->
-    File = write_lan_config(Config, "server.config", default_defaults(), ?HOSTS),
+init_per_group(server, Config0) ->
+    Dir = drop_in_dir(Config0, "lan.d"),
+    Config = [{drop_in_dir, Dir} | Config0],
+    File = write_lan_config(Config, "server.config", default_defaults(), ?HOSTS, server_extras()),
     %% A zone with no keysets on purpose: `priv/zones/example.com.json' is signed
     %% with an ML-DSA-44 key, which needs a `crypto' built against OpenSSL 3.5 or
     %% newer, and this case is about the loader, not about DNSSEC.
@@ -153,17 +157,57 @@ bad_input_is_reported(_) ->
 file_is_consulted(Config) ->
     File = write_lan_config(Config, "consult.config", default_defaults(), ?HOSTS),
     Loaded = erldns_lan_config:load(File),
-    ?assertMatch(#{domain := ~"home.lan."}, Loaded),
-    ?assertEqual(4, length(maps:get(hosts, Loaded))),
+    Primary = erldns_lan_config:primary(Loaded),
+    ?assertMatch(#{domain := ~"home.lan."}, Primary),
+    ?assertEqual(4, length(maps:get(hosts, Primary))),
+    ?assertEqual([Primary], erldns_lan_config:subnets(Loaded)),
     ?assertEqual(disabled, erldns_lan_config:load(undefined)),
     ?assertEqual(disabled, erldns_lan_config:load("/nonexistent/lan.config")).
 
 inline_defaults_override_the_file(Config) ->
     File = write_lan_config(Config, "override.config", default_defaults(), ?HOSTS),
     Loaded = erldns_lan_config:load(#{file => File, defaults => [{domain, "other.lan"}]}),
-    ?assertMatch(#{domain := ~"other.lan."}, Loaded),
+    Primary = erldns_lan_config:primary(Loaded),
+    ?assertMatch(#{domain := ~"other.lan."}, Primary),
     %% Everything not overridden still comes from the file.
-    ?assertMatch(#{network := {{192, 168, 1, 0}, 24}}, Loaded).
+    ?assertMatch(#{network := {{192, 168, 1, 0}, 24}}, Primary).
+
+subnets_and_includes_are_expanded(Config) ->
+    Dir = drop_in_dir(Config, "expand.d"),
+    ok = file:write_file(
+        filename:join(Dir, "vm.config"),
+        <<
+            "{\"arch-i2\", \"10.77.0.100\", \"52:54:00:1a:2b:3c\"}.\n"
+            "{hosts, [{\"arch-i3\", \"10.77.0.101\"}]}.\n"
+            "{desktop, \"192.168.1.50\"}.\n"
+        >>
+    ),
+    File = write_lan_config(Config, "subnets.config", default_defaults(), ?HOSTS, [
+        {subnet, qemu, [{domain, "qemu"}, {network, "10.77.0.0/24"}, {router, "10.77.0.1"}]},
+        {include, "expand.d/*.config"}
+    ]),
+    Loaded = erldns_lan_config:load(File),
+    [Primary, Qemu] = erldns_lan_config:subnets(Loaded),
+    ?assertEqual(~"primary", maps:get(name, Primary)),
+    ?assertEqual(~"qemu", maps:get(name, Qemu)),
+    %% Every dropped-in host joined the subnet holding its address.
+    ?assertEqual(5, length(maps:get(hosts, Primary))),
+    ?assertEqual(
+        [~"arch-i2.qemu.", ~"arch-i3.qemu."], [F || #{fqdn := F} <- maps:get(hosts, Qemu)]
+    ),
+    ?assertMatch(#{router := {10, 77, 0, 1}, netmask := {255, 255, 255, 0}}, Qemu),
+    ?assertEqual(Qemu, erldns_lan_config:subnet_for({10, 77, 0, 100}, Loaded)),
+    ?assertEqual(Primary, erldns_lan_config:subnet_for({192, 168, 1, 7}, Loaded)),
+    ?assertEqual(undefined, erldns_lan_config:subnet_for({8, 8, 8, 8}, Loaded)),
+    %% Each subnet keeps its own zones, and the MAC binding came along.
+    ?assertMatch(
+        #{fqdn := ~"arch-i2.qemu.", dhcp := true},
+        erldns_lan_config:host_by_mac({16#52, 16#54, 0, 16#1a, 16#2b, 16#3c}, Qemu)
+    ),
+    ?assertMatch([{~"qemu.", _}, {~"0.77.10.in-addr.arpa.", _}], erldns_lan_zones:build(Qemu)),
+    %% An include file carries hosts and nothing else.
+    ok = file:write_file(filename:join(Dir, "bad.config"), <<"{defaults, [{domain, \"x\"}]}.\n">>),
+    ?assertError({badlan, {file, _, {hosts_only_in, defaults}}}, erldns_lan_config:load(File)).
 
 %% Zone building
 
@@ -265,21 +309,65 @@ reload_picks_up_changes(Config) ->
     Node = proplists:get_value(node, Config),
     File = proplists:get_value(lan_file, Config),
     Hosts = ?HOSTS ++ [{extra, "192.168.1.77", "52:54:00:aa:bb:77"}],
-    ok = file:write_file(File, format_lan(default_defaults(), Hosts)),
+    ok = file:write_file(File, format_lan(default_defaults(), Hosts, server_extras())),
     {ok, 2} = erpc:call(Node, erldns_lan, reload, []),
     ?assertMatch(
         [#dns_rr{data = #dns_rrdata_a{ip = {192, 168, 1, 77}}}],
         records(Node, ~"extra.home.lan", ?DNS_TYPE_A)
     ),
+    %% A host taken out of the file stops being served.
+    ok = file:write_file(File, format_lan(default_defaults(), ?HOSTS, server_extras())),
+    {ok, 2} = erpc:call(Node, erldns_lan, reload, []),
+    ?assertEqual([], records(Node, ~"extra.home.lan", ?DNS_TYPE_A)),
     %% A file that does not parse leaves the running configuration alone.
     ok = file:write_file(File, <<"{defaults, [">>),
     ?assertMatch({error, _}, erpc:call(Node, erldns_lan, reload, [])),
-    ?assertNotEqual([], records(Node, ~"extra.home.lan", ?DNS_TYPE_A)).
+    ?assertNotEqual([], records(Node, ~"nas.home.lan", ?DNS_TYPE_A)),
+    ok = file:write_file(File, format_lan(default_defaults(), ?HOSTS, server_extras())),
+    {ok, 2} = erpc:call(Node, erldns_lan, reload, []).
+
+%% The include files are re-read on a timer, which is what lets another tool add
+%% a host by dropping a file next to the configuration.
+dropped_in_hosts_are_picked_up(Config) ->
+    Node = proplists:get_value(node, Config),
+    Drop = filename:join(?config(drop_in_dir, Config), "vm.config"),
+    ok = file:write_file(Drop, <<"{vm1, \"192.168.1.90\", \"52:54:00:aa:bb:90\"}.\n">>),
+    ?assertMatch(
+        [#dns_rr{data = #dns_rrdata_a{ip = {192, 168, 1, 90}}}],
+        until(fun() -> records(Node, ~"vm1.home.lan", ?DNS_TYPE_A) end, fun(R) -> R =/= [] end)
+    ),
+    ?assertMatch(
+        [#dns_rr{data = #dns_rrdata_ptr{dname = ~"vm1.home.lan."}}],
+        records(Node, ~"90.1.168.192.in-addr.arpa", ?DNS_TYPE_PTR)
+    ),
+    %% And when the file goes away, so does the host.
+    ok = file:delete(Drop),
+    ?assertEqual(
+        [], until(fun() -> records(Node, ~"vm1.home.lan", ?DNS_TYPE_A) end, fun(R) -> R =:= [] end)
+    ).
 
 %% Helpers
 
 default_defaults() ->
     [{domain, "home.lan"}, {network, "192.168.1.0/24"}].
+
+server_extras() ->
+    [{include, "lan.d/*.config"}, {watch, 100}].
+
+until(Fun, Pred) ->
+    until(Fun, Pred, 50).
+
+until(Fun, _, 0) ->
+    Fun();
+until(Fun, Pred, Left) ->
+    Value = Fun(),
+    case Pred(Value) of
+        true ->
+            Value;
+        false ->
+            timer:sleep(100),
+            until(Fun, Pred, Left - 1)
+    end.
 
 of_type(Records, Type) ->
     [R || #dns_rr{type = T} = R <- Records, T =:= Type].
@@ -323,12 +411,24 @@ soa_json() ->
     }.
 
 write_lan_config(Config, Name, Defaults, Hosts) ->
+    write_lan_config(Config, Name, Defaults, Hosts, []).
+
+write_lan_config(Config, Name, Defaults, Hosts, Extra) ->
     Dir = proplists:get_value(priv_dir, Config),
     File = filename:join(Dir, Name),
-    ok = file:write_file(File, format_lan(Defaults, Hosts)),
+    ok = file:write_file(File, format_lan(Defaults, Hosts, Extra)),
     File.
 
 format_lan(Defaults, Hosts) ->
-    unicode:characters_to_binary(
-        io_lib:format("{defaults, ~p}.~n{hosts, ~p}.~n", [Defaults, Hosts])
-    ).
+    format_lan(Defaults, Hosts, []).
+
+format_lan(Defaults, Hosts, Extra) ->
+    unicode:characters_to_binary([
+        io_lib:format("{defaults, ~p}.~n{hosts, ~p}.~n", [Defaults, Hosts]),
+        [io_lib:format("~p.~n", [Term]) || Term <- Extra]
+    ]).
+
+drop_in_dir(Config, Name) ->
+    Dir = filename:join(proplists:get_value(priv_dir, Config), Name),
+    ok = filelib:ensure_path(Dir),
+    Dir.

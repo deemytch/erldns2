@@ -5,6 +5,10 @@ in a forward zone, once in a reverse zone, once in a DHCP server's static
 bindings. This describes it once, as a list of `{Name, Ip, Mac}` tuples plus a
 block of defaults, and derives the rest.
 
+Further networks are described by `subnet` blocks of the same shape, and hosts
+that other tools add and remove by themselves live in separate include files;
+see [More than one network](#more-than-one-network).
+
 Nothing here replaces the native configuration. Zones written out in full are
 loaded first and always win; see [Interaction with native zones](#interaction-with-native-zones).
 
@@ -26,7 +30,9 @@ opened, and `erldns` behaves exactly as it did before.
 
 ## The file
 
-Two terms, each ending in a full stop, in the format `file:consult/1` reads.
+Terms ending in a full stop, in the format `file:consult/1` reads. `defaults`
+and `hosts` describe the primary network; `subnet`, `include` and `watch` are
+optional and covered further down.
 
 ```erlang
 {defaults, [
@@ -97,7 +103,10 @@ router record from the DHCP reply.
 | `minimum` | The zone's `ttl` |
 
 `forwarders` is a list of addresses, or `{Address, Port}` tuples for a resolver
-on a non-standard port.
+on a non-standard port. It is read from the primary network only.
+
+`name` names the network in logs and in the lease tables; it defaults to
+`primary` for the `defaults` block and is given by the `subnet` block otherwise.
 
 ### The `dhcp` block
 
@@ -123,6 +132,59 @@ one network card on a machine with several, use `interface` (`{interface,
 `on_bind_error` decides what happens when port 67 cannot be opened, which
 usually means the process is not root or another DHCP daemon is installed.
 `log` records the reason and carries on serving DNS; `crash` refuses to start.
+
+## More than one network
+
+A router that also serves a second network — virtual machines on another host, a
+guest network, a lab segment — describes it with a `subnet` block taking exactly
+the keys of `defaults`, plus its own `hosts`:
+
+```erlang
+{subnet, qemu, [
+    {domain, "qemu"},
+    {network, "10.77.0.0/24"},
+    {router, "10.77.0.1"},
+    {dns, ["192.168.1.1"]},
+    {ns, ["gw.home.lan."]},
+    {dhcp, [{pool, {"10.77.0.200", "10.77.0.250"}}]}
+]}.
+```
+
+Blocks may be repeated, and each one gets its own zones, its own DHCP options and
+its own lease table. The `defaults` block stays the primary network: it is the
+one a broadcast DHCP request is served from, the one `forwarders` is read from,
+and the one a host of unknown address falls back to.
+
+### Include files
+
+```erlang
+{include, "lan.d/*.config"}.
+```
+
+The glob is relative to the directory of the configuration file. The files it
+matches carry host entries and nothing else, as bare tuples, as a `hosts` list,
+or both:
+
+```erlang
+{"arch-i2", "10.77.0.100", "52:54:00:1a:2b:3c"}.
+{"arch-i3", "10.77.0.101", "52:54:00:1a:2b:3d"}.
+```
+
+Each host joins the subnet whose network contains its address, so a tool that
+adds and removes machines only ever writes its own file and never touches the
+hand-written configuration. A host whose address falls in no declared network
+joins the primary one.
+
+### Watching
+
+The configuration file and every include file are checked every `{watch, 5000}`
+milliseconds — their names, sizes and modification times. When something
+changed, the file is re-read and the zones are reinstalled; when nothing did,
+nothing happens, so zone versions do not churn. `{watch, false}` turns this off
+and leaves `erldns_lan:reload/0` as the only way in.
+
+A file that does not parse is reported and the running configuration is kept.
+The next tick tries again, so correcting the file is enough to recover.
 
 ## What gets generated
 
@@ -155,6 +217,15 @@ records for the machines.
 
 A log line at `info` reports how many records were kept and how many added.
 
+What a zone held before the first generated record went into it is remembered,
+so a host that disappears from the configuration also disappears from the zone,
+while hand-written records stay. A zone that the configuration stops describing
+altogether is removed if it was generated, and otherwise restored to the records
+it had.
+
+Two subnets sharing a domain are installed as one zone, keeping the apex of the
+first of them.
+
 ## DHCP
 
 A host with a hardware address gets that address and nothing else; there is no
@@ -167,7 +238,21 @@ had for as long as nobody else holds it. Leases live in memory only. After a
 restart the server does not remember them, and clients that come back asking for
 the address they hold are confirmed, so in practice nothing moves.
 
-Current leases, from a shell attached to the node:
+### Relay agents
+
+A request that arrives with `giaddr` set has passed through a relay agent, which
+puts its own address on the client's network there. That address picks the
+subnet: the client is given an address out of that subnet's pool or its static
+bindings, told that subnet's netmask, router and resolvers, and the reply goes
+back to `giaddr` port 67 for the relay to deliver. A `giaddr` in no declared
+network is not answered.
+
+A request that arrives as a broadcast, without `giaddr`, is served from the
+primary network. A UDP socket cannot say which card a broadcast came in on, so on
+a machine serving several networks directly — rather than through relays — bind
+one `erldns` per network with `interface`, or let the relays do the routing.
+
+Current leases, across all subnets, from a shell attached to the node:
 
 ```erlang
 erldns_dhcp_server:leases().
@@ -208,7 +293,8 @@ root: there is no DNSSEC validation here, and the upstream resolver is trusted.
 erldns_lan:reload().
 ```
 
-Re-reads the file and reinstalls the generated zones. A configuration that does
-not parse is reported and the running one is left alone. Running DHCP leases
-survive the reload; the DHCP socket and its settings do not change until the
-node restarts.
+Re-reads the file, its include files and reinstalls the generated zones, which
+the watcher described above also does on its own. A configuration that does not
+parse is reported and the running one is left alone. Running DHCP leases survive
+the reload; the DHCP socket and its settings do not change until the node
+restarts, so `port`, `bind` and `interface` take effect only then.

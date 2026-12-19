@@ -16,18 +16,27 @@ requires to be echoed actually are. See `UPSTREAM-BUGS.md`.
 -export([get_option/2, get_option/3, set_option/2, set_options/2]).
 -export([ip_to_int/1, int_to_ip/1, mac_to_binary/1]).
 
--export_type([package/0, option/0, message_type/0, ip/0, mac/0]).
+-export_type([package/0, op/0, htype/0, int32/0, short/0, flags/0]).
+-export_type([option/0, message_type/0, ip/0, mac/0]).
 
 -define(LOG_META, #{domain => [erldns, dhcp]}).
 -define(MAGIC_COOKIE, 99, 130, 83, 99).
 %% RFC 951: a BOOTP message is 300 bytes; relays and a few clients drop shorter ones.
 -define(MIN_PACKET, 300).
 
+%% The record lives in the header, its field types here, so that the header
+%% carries no types of its own and every module including it sees the same ones.
 -type package() :: #dhcp_package{}.
--type option() :: dhcp_option().
--type message_type() :: dhcp_message_type().
--type ip() :: dhcp_ip().
--type mac() :: dhcp_mac().
+-type op() :: request | reply.
+-type htype() :: ethernet | ieee802 | atom().
+-type int32() :: 0..16#FFFFFFFF.
+-type short() :: 0..16#FFFF.
+-type flags() :: [broadcast].
+-type ip() :: int32().
+-type mac() :: {byte(), byte(), byte(), byte(), byte(), byte()}.
+-type option() :: {atom(), dynamic()}.
+-type message_type() ::
+    discover | offer | request | decline | ack | nak | release | inform | force_renew.
 
 -doc "Decode a datagram. Never raises: a malformed packet is an error, not a crash.".
 -spec decode(binary()) -> {ok, package()} | {error, term()}.
@@ -235,7 +244,7 @@ decode_options(<<0:8, R/binary>>, Opts) ->
     decode_options(R, Opts);
 decode_options(<<255:8, _/binary>>, Opts) ->
     Opts;
-decode_options(<<>>, Opts) ->
+decode_options(~"", Opts) ->
     Opts;
 decode_options(<<Code:8, R/binary>>, Opts) ->
     case option_by_code(Code) of
@@ -257,7 +266,7 @@ encode_option({Key, Value}) ->
             <<Code:8, (encode_type(Type, Value))/binary>>;
         false ->
             ?LOG_WARNING(#{what => unsupported_dhcp_option, option => Key}, ?LOG_META),
-            <<>>
+            ~""
     end.
 
 decode_type(integer, <<L:8, I:L/integer-unit:8, R/binary>>) when L >= 1 ->

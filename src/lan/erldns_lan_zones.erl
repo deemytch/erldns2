@@ -4,60 +4,117 @@ Turns the expanded LAN configuration into forward and reverse zones.
 
 One forward zone is built for the configured domain and one reverse zone per
 distinct network the hosts fall into, each with its own SOA and NS records.
+Subnets sharing a domain are installed as one zone, keeping the apex of the
+first one.
 
 Zones loaded from the native configuration are never overwritten: where a name
 and type already exists, the record generated from the short form is dropped and
 the hand-written one kept, which is what makes the two forms usable together.
+What a zone held before the first generated record went into it is remembered,
+so a later reload can also drop hosts that have gone from the configuration
+without touching anything hand-written.
 """.
 
 -include_lib("dns_erlang/include/dns.hrl").
 -include_lib("kernel/include/logger.hrl").
 -include_lib("erldns/include/erldns.hrl").
 
--export([build/1, install/1]).
+-export([build/1, build_all/1, install/1, forget/0]).
 
 -define(LOG_META, #{domain => [erldns, lan]}).
+-define(NATIVE, {?MODULE, native}).
+-define(INSTALLED, {?MODULE, installed}).
 
--doc "Build the zones described by a LAN configuration, without installing them.".
+-doc "Build the zones of one subnet, without installing them.".
 -spec build(erldns_lan_config:config()) -> [{dns:dname(), [dns:rr()]}].
 build(#{domain := Domain, hosts := Hosts} = Config) ->
     [{Domain, forward_zone(Config)} | reverse_zones(Hosts, Config)].
 
--doc "Build the zones and put them in the zone cache, merging with what is already there.".
--spec install(disabled | erldns_lan_config:config()) -> non_neg_integer().
-install(disabled) ->
-    0;
-install(Config) ->
-    Zones = build(Config),
-    lists:foreach(fun install_zone/1, Zones),
-    ?LOG_INFO(
-        #{what => lan_zones_installed, zones => [Name || {Name, _} <- Zones]},
-        ?LOG_META
+-doc "Build the zones of every subnet, those sharing a name merged into one.".
+-spec build_all([erldns_lan_config:config()]) -> [{dns:dname(), [dns:rr()]}].
+build_all(Subnets) ->
+    Grouped = lists:foldl(
+        fun({Name, Records}, Acc) ->
+            maps:update_with(Name, fun(Rs) -> Rs ++ Records end, Records, Acc)
+        end,
+        #{},
+        lists:append([build(S) || S <- Subnets])
     ),
+    [{Name, apex_once(Records)} || Name := Records <- Grouped].
+
+%% The apex belongs to the zone and not to a subnet, so of several SOA records
+%% the one of the first subnet that named the zone is the one that stays.
+apex_once(Records) ->
+    {Soa, Rest} = lists:partition(fun(#dns_rr{type = T}) -> T =:= ?DNS_TYPE_SOA end, Records),
+    lists:usort(lists:sublist(Soa, 1) ++ Rest).
+
+-doc "Build the zones and put them in the zone cache, merging with what is already there.".
+-spec install(disabled | erldns_lan_config:lan()) -> non_neg_integer().
+install(disabled) ->
+    lists:foreach(fun revert_zone/1, persistent_term:get(?INSTALLED, [])),
+    _ = persistent_term:erase(?INSTALLED),
+    0;
+install(Lan) ->
+    Zones = build_all(erldns_lan_config:subnets(Lan)),
+    Names = [Name || {Name, _} <- Zones],
+    lists:foreach(fun install_zone/1, Zones),
+    %% A zone the configuration no longer describes goes back to whatever it held
+    %% before, which for a generated one means it goes away.
+    lists:foreach(fun revert_zone/1, persistent_term:get(?INSTALLED, []) -- Names),
+    persistent_term:put(?INSTALLED, Names),
+    ?LOG_INFO(#{what => lan_zones_installed, zones => Names}, ?LOG_META),
     length(Zones).
 
+revert_zone(Name) ->
+    case native(Name) of
+        {[], _, _} ->
+            ?LOG_INFO(#{what => lan_zone_removed, zone => Name}, ?LOG_META),
+            erldns_zone_cache:delete_zone(Name);
+        _ ->
+            install_zone({Name, []})
+    end.
+
+-doc "Forget what the zones held natively, so the next install snapshots them again.".
+-spec forget() -> ok.
+forget() ->
+    _ = persistent_term:erase(?NATIVE),
+    _ = persistent_term:erase(?INSTALLED),
+    ok.
+
 install_zone({Name, Records}) ->
+    {Native, Keysets, ZoneOpts} = native(Name),
+    Taken = sets:from_list([key(R) || R <- Native], [{version, 2}]),
+    Added = [R || R <- Records, not sets:is_element(key(R), Taken)],
+    ?LOG_INFO(
+        #{what => lan_zone_installed, zone => Name, kept => length(Native), added => length(Added)},
+        ?LOG_META
+    ),
+    Merged = lists:usort(Native ++ Added),
+    Rebuilt = erldns_zones:build_zone(Name, version(Merged), Merged, Keysets),
+    %% `build_zone/4' leaves the options at their default, so the ones the native
+    %% zone was loaded with are put back rather than dropped.
+    erldns_zone_cache:put_zone(Rebuilt#zone{opts = ZoneOpts}).
+
+%% The zone as it was before the first generated record went into it. Taken once
+%% and kept, so that a reload merges against the hand-written records and not
+%% against what the previous reload generated, which would never go away again.
+native(Name) ->
+    Snapshots = persistent_term:get(?NATIVE, #{}),
+    case Snapshots of
+        #{Name := Snapshot} ->
+            Snapshot;
+        #{} ->
+            Snapshot = snapshot(Name),
+            persistent_term:put(?NATIVE, Snapshots#{Name => Snapshot}),
+            Snapshot
+    end.
+
+snapshot(Name) ->
     case erldns_zone_cache:lookup_zone(Name) of
         zone_not_found ->
-            erldns_zone_cache:put_zone({Name, version(Records), Records});
+            {[], [], #{}};
         #zone{keysets = Keysets, opts = ZoneOpts} = Zone ->
-            Existing = erldns_zone_cache:get_zone_records(Zone),
-            Taken = sets:from_list([key(R) || R <- Existing], [{version, 2}]),
-            Added = [R || R <- Records, not sets:is_element(key(R), Taken)],
-            ?LOG_INFO(
-                #{
-                    what => lan_zone_merged_into_native,
-                    zone => Name,
-                    kept => length(Existing),
-                    added => length(Added)
-                },
-                ?LOG_META
-            ),
-            Merged = lists:usort(Existing ++ Added),
-            Rebuilt = erldns_zones:build_zone(Name, version(Merged), Merged, Keysets),
-            %% `build_zone/4' leaves the options at their default, so the ones the
-            %% native zone was loaded with are put back rather than dropped.
-            erldns_zone_cache:put_zone(Rebuilt#zone{opts = ZoneOpts})
+            {erldns_zone_cache:get_zone_records(Zone), Keysets, ZoneOpts}
     end.
 
 %% What a record occupies in the zone. Compared on split labels rather than on the

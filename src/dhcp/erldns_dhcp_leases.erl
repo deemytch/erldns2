@@ -15,7 +15,7 @@ stable across reboots without writing anything down.
 
 -export([new/0, find/2, offer/4, commit/4, release/2, decline/3, purge/2, to_list/1]).
 
--export_type([table/0, lease/0, context/0]).
+-export_type([table/0, lease/0, context/0, ip/0, mac/0]).
 
 -type ip() :: inet:ip4_address().
 -type mac() :: erldns_lan_config:mac().

@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hardware address and an optional pool. Started only when the LAN configuration
   asks for it. The packet codec is derived from
   [project-fifo/dhcp](https://github.com/project-fifo/dhcp).
+- Further networks in that same configuration, as repeatable `{subnet, Name,
+  Settings}` blocks taking the keys of `defaults`. Each one gets its own zones,
+  DHCP options and lease table. A DHCP request arriving through a relay agent is
+  served from the subnet holding the relay's own address, with the reply going
+  back to `giaddr`.
+- `{include, "lan.d/*.config"}`, which reads host entries from files another tool
+  can add and remove on its own; each host joins the subnet holding its address.
+  The configuration and its include files are re-read when they change on disk,
+  every `{watch, 5000}` milliseconds.
 - `erldns_forwarder`, a pipe that answers queries outside the local zones by
   forwarding them to upstream resolvers, in place of the
   `erldns_resolver_recursive` stub.

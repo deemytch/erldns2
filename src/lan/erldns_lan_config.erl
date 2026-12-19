@@ -7,16 +7,23 @@ The short form is a file of Erlang terms, consulted at run time, holding a
 DNS zones and the DHCP server need is derived from those two blocks; see
 `docs/lan.md` for the list of keys and what each one defaults to.
 
+A further network is described by a `{subnet, Name, Settings}` block taking the
+same keys as `defaults`, and `{include, "lan.d/*.config"}` pulls in files that
+carry host entries only, which other tools can drop in and remove. A dropped-in
+host joins the subnet whose network contains its address.
+
 This module only reads and validates. Zone building lives in
 `m:erldns_lan_zones` and the DHCP side in `m:erldns_dhcp_server`.
 """.
 
 -include_lib("kernel/include/logger.hrl").
+-include_lib("kernel/include/file.hrl").
 
 -export([load/0, load/1, expand/2]).
 -export([format_ip/1, format_mac/1, network_of/2, host_by_mac/2]).
+-export([primary/1, subnets/1, subnet_for/2, watch/1, changed/1]).
 
--export_type([config/0, host/0, ip/0, mac/0, network/0]).
+-export_type([config/0, lan/0, host/0, ip/0, mac/0, network/0]).
 
 -define(LOG_META, #{domain => [erldns, lan]}).
 
@@ -37,8 +44,9 @@ This module only reads and validates. Zone building lives in
     dhcp_options := [tuple()]
 }.
 
--doc "The expanded LAN configuration, as consumed by the zone builder and the DHCP server.".
+-doc "One expanded subnet, as consumed by the zone builder and the DHCP server.".
 -type config() :: #{
+    name := binary(),
     domain := binary(),
     network := network(),
     netmask := ip(),
@@ -53,13 +61,22 @@ This module only reads and validates. Zone building lives in
     forwarders := [{ip(), inet:port_number()}]
 }.
 
+-doc "Every subnet of the LAN, with the files it was read from.".
+-type lan() :: #{
+    file := undefined | file:name_all(),
+    globs := [string()],
+    watch := false | pos_integer(),
+    sources := [{file:name_all(), term()}],
+    subnets := [config(), ...]
+}.
+
 -doc "Read the LAN configuration named by the `lan` application environment key.".
--spec load() -> disabled | config().
+-spec load() -> disabled | lan().
 load() ->
     load(application:get_env(erldns, lan, undefined)).
 
 -doc "Read a LAN configuration from a file path, or from an already inline map.".
--spec load(undefined | file:name_all() | map()) -> disabled | config().
+-spec load(undefined | file:name_all() | map()) -> disabled | lan().
 load(undefined) ->
     disabled;
 load(Path) when is_list(Path); is_binary(Path) ->
@@ -67,12 +84,29 @@ load(Path) when is_list(Path); is_binary(Path) ->
 load(#{file := Path} = Source) ->
     case file:consult(Path) of
         {ok, Terms} ->
-            Hosts = proplists:get_value(hosts, Terms, []),
-            ?LOG_INFO(#{what => lan_config_read, file => Path, hosts => length(Hosts)}, ?LOG_META),
+            Globs = globs(get_value(include, Terms, [])),
+            Files = included(Path, Globs),
             %% Keys given inline in sys.config win over the file, so a release can
             %% ship one lan.config and still pin, say, the bind address per node.
-            Defaults = maps:get(defaults, Source, []) ++ proplists:get_value(defaults, Terms, []),
-            expand(Defaults, Hosts);
+            Inline = maps:get(defaults, Source, []),
+            Subnets = expand_subnets(Terms, Inline, lists:append([hosts_of(F) || F <- Files])),
+            ?LOG_INFO(
+                #{
+                    what => lan_config_read,
+                    file => Path,
+                    included => length(Files),
+                    subnets => [N || #{name := N} <- Subnets],
+                    hosts => lists:sum([length(H) || #{hosts := H} <- Subnets])
+                },
+                ?LOG_META
+            ),
+            #{
+                file => Path,
+                globs => Globs,
+                watch => watch_interval(get_value(watch, Terms, 5000)),
+                sources => [signature(F) || F <- [Path | Files]],
+                subnets => Subnets
+            };
         {error, enoent} ->
             ?LOG_WARNING(#{what => lan_config_missing, file => Path}, ?LOG_META),
             disabled;
@@ -80,16 +114,154 @@ load(#{file := Path} = Source) ->
             erlang:error({badlan, {file, Path, consult_error(Reason)}})
     end;
 load(#{} = Source) ->
-    expand(maps:get(defaults, Source, []), maps:get(hosts, Source, [])).
+    Defaults = maps:get(defaults, Source, []),
+    #{
+        file => undefined,
+        globs => [],
+        watch => false,
+        sources => [],
+        subnets => [expand(Defaults, maps:get(hosts, Source, []))]
+    }.
 
-consult_error({Line, Mod, Term}) when is_integer(Line) ->
-    unicode:characters_to_binary([integer_to_list(Line), ": ", Mod:format_error(Term)]);
+%% Both a POSIX reason and the `{Line, Module, Term}' a parse error comes back as.
 consult_error(Reason) ->
-    Reason.
+    unicode:characters_to_binary(file:format_error(Reason)).
+
+-doc "The subnet every other one defaults to: the `defaults` and `hosts` blocks.".
+-spec primary(lan()) -> config().
+primary(#{subnets := [Primary | _]}) ->
+    Primary.
+
+-doc "Every subnet, the primary one first.".
+-spec subnets(lan()) -> [config(), ...].
+subnets(#{subnets := Subnets}) ->
+    Subnets.
+
+-doc "The subnet an address belongs to, used to place a relayed DHCP request.".
+-spec subnet_for(ip(), lan()) -> undefined | config().
+subnet_for(Ip, #{subnets := Subnets}) ->
+    case [S || #{network := {Addr, Prefix}} = S <- Subnets, network_of(Ip, Prefix) =:= Addr] of
+        [Subnet | _] -> Subnet;
+        [] -> undefined
+    end.
+
+-doc "How often to look for changes on disk, in milliseconds, or `false`.".
+-spec watch(lan()) -> false | pos_integer().
+watch(#{watch := Watch}) ->
+    Watch.
+
+-doc "Whether any watched file has changed, been added or gone away.".
+-spec changed(lan()) -> boolean().
+changed(#{file := undefined}) ->
+    false;
+changed(#{file := Path, globs := Globs, sources := Sources}) ->
+    [signature(F) || F <- [Path | included(Path, Globs)]] =/= Sources.
+
+%% Subnets
+
+%% The primary subnet keeps the plain `defaults' and `hosts' blocks, so a
+%% single-network configuration reads exactly as it did before.
+expand_subnets(Terms, Inline, DroppedIn) ->
+    Defaults = Inline ++ get_value(defaults, Terms, []),
+    Specs =
+        [
+            {
+                subnet_name(get_value(name, Defaults, "primary")),
+                Defaults,
+                get_value(hosts, Terms, [])
+            }
+            | [
+                {subnet_name(Name), Settings, get_value(hosts, Settings, [])}
+             || {subnet, Name, Settings} <- Terms
+            ]
+        ],
+    Names = [N || {N, _, _} <- Specs],
+    length(lists:usort(Names)) =:= length(Names) orelse
+        erlang:error({badlan, {subnet, Names, duplicate_subnet_name}}),
+    Placed = place(DroppedIn, Specs),
+    [
+        expand(Name, Settings, Hosts ++ lists:reverse(maps:get(Name, Placed, [])))
+     || {Name, Settings, Hosts} <- Specs
+    ].
+
+subnet_name(Name) ->
+    to_label(Name).
+
+%% A host from an include file belongs to the subnet holding its address; with
+%% no match it lands in the primary one, which is where a plain LAN wants it.
+place([], _) ->
+    #{};
+place(Hosts, [{Primary, _, _} | _] = Specs) ->
+    Networks = [{N, declared_network(S)} || {N, S, _} <- Specs],
+    Of = fun(Ip) ->
+        case [N || {N, {Addr, Prefix}} <- Networks, network_of(Ip, Prefix) =:= Addr] of
+            [Name | _] -> Name;
+            [] -> Primary
+        end
+    end,
+    lists:foldl(
+        fun(Host, Acc) ->
+            {Name, Ip, _, _} = host_parts(Host),
+            Key = Of(ip(Ip, {host, Name})),
+            maps:update_with(Key, fun(L) -> [Host | L] end, [Host], Acc)
+        end,
+        #{},
+        Hosts
+    ).
+
+declared_network(Settings) ->
+    case get_value(network, Settings, undefined) of
+        undefined -> undefined;
+        Spec -> network(Spec, [])
+    end.
+
+%% Include files
+
+globs(Specs) ->
+    [unicode:characters_to_list(G) || G <- ensure_list(Specs, include)].
+
+included(Path, Globs) ->
+    Dir = filename:dirname(Path),
+    lists:usort([F || G <- Globs, F <- wildcard(G, Dir)]).
+
+wildcard(Glob, Dir) ->
+    case filename:pathtype(Glob) of
+        relative -> [filename:join(Dir, F) || F <- filelib:wildcard(Glob, Dir)];
+        _ -> filelib:wildcard(Glob)
+    end.
+
+hosts_of(File) ->
+    case file:consult(File) of
+        {ok, Terms} -> lists:append([dropped_in(T, File) || T <- Terms]);
+        {error, Reason} -> erlang:error({badlan, {file, File, consult_error(Reason)}})
+    end.
+
+dropped_in({hosts, Hosts}, _) when is_list(Hosts) ->
+    Hosts;
+dropped_in({Key, _}, File) when Key =:= defaults; Key =:= include; Key =:= watch ->
+    erlang:error({badlan, {file, File, {hosts_only_in, Key}}});
+dropped_in({subnet, _, _}, File) ->
+    erlang:error({badlan, {file, File, {hosts_only_in, subnet}}});
+dropped_in(Host, _) when tuple_size(Host) >= 2, tuple_size(Host) =< 4 ->
+    [Host];
+dropped_in(Other, File) ->
+    erlang:error({badlan, {file, File, {Other, not_a_host_tuple}}}).
+
+signature(File) ->
+    case file:read_file_info(File, [{time, posix}]) of
+        {ok, #file_info{mtime = Mtime, size = Size}} -> {File, {Mtime, Size}};
+        {error, Reason} -> {File, Reason}
+    end.
+
+watch_interval(false) -> false;
+watch_interval(Ms) -> pos_int(watch, Ms).
 
 -doc "Expand a `defaults` proplist and a `hosts` list into a full configuration.".
 -spec expand([tuple()], [tuple()]) -> config().
 expand(Defaults, HostTuples) ->
+    expand(subnet_name(get_value(name, Defaults, "primary")), Defaults, HostTuples).
+
+expand(Name, Defaults, HostTuples) ->
     Domain = to_fqdn(get_value(domain, Defaults, "lan")),
     Hosts0 = [host(H, Domain) || H <- HostTuples],
     Network = network(get_value(network, Defaults, undefined), Hosts0),
@@ -101,6 +273,7 @@ expand(Defaults, HostTuples) ->
     Ns = nameservers(get_value(ns, Defaults, undefined), Hosts, Router, Domain),
     Dns = resolvers(get_value(dns, Defaults, undefined), Ns, Hosts, Router),
     #{
+        name => Name,
         domain => Domain,
         network => Network,
         netmask => Netmask,

@@ -8,7 +8,12 @@
 
 -define(KNOWN_MAC, {16#52, 16#54, 0, 16#aa, 16#bb, 2}).
 -define(UNKNOWN_MAC, {16#52, 16#54, 0, 16#ff, 16#ff, 16#ff}).
+-define(VM_MAC, {16#52, 16#54, 0, 16#cc, 16#dd, 1}).
 -define(SERVER_ID, {192, 168, 1, 1}).
+%% The relay agent of the test, which is also the address its subnet is reached
+%% at: a reply to a relayed request goes to giaddr:67, so for the exchange to be
+%% observable here that address has to be one this node can bind.
+-define(RELAY, {127, 0, 0, 2}).
 
 -spec all() -> [ct_suite:ct_test_def()].
 all() ->
@@ -36,7 +41,8 @@ groups() ->
             static_binding_is_offered,
             pool_serves_unknown_clients,
             request_for_the_wrong_address_is_naked,
-            inform_gets_options_without_a_lease
+            inform_gets_options_without_a_lease,
+            relayed_request_uses_its_own_subnet
         ]}
     ].
 
@@ -224,6 +230,31 @@ inform_gets_options_without_a_lease(Config) ->
     ?assertEqual(undefined, erldns_dhcp_package:get_option(ip_address_lease_time, Ack)),
     ?assertNotEqual(undefined, erldns_dhcp_package:get_option(domain_name_server, Ack)).
 
+relayed_request_uses_its_own_subnet(Config) ->
+    Offer = relayed(Config, discover(?VM_MAC), ?RELAY),
+    ?assertEqual(offer, Offer#dhcp_package.message_type),
+    %% The static binding of the relayed subnet, with that subnet's own options.
+    ?assertEqual({127, 0, 0, 50}, yiaddr(Offer)),
+    ?assertEqual(erldns_dhcp_package:ip_to_int(?RELAY), Offer#dhcp_package.giaddr),
+    ?assertEqual(~"vm.lan", erldns_dhcp_package:get_option(domain_name, Offer)),
+    ?assertEqual(~"vm1", erldns_dhcp_package:get_option(hostname, Offer)),
+    ?assertEqual(
+        erldns_dhcp_package:ip_to_int({255, 255, 255, 0}),
+        erldns_dhcp_package:get_option(subnet_mask, Offer)
+    ),
+    ?assertEqual(
+        [erldns_dhcp_package:ip_to_int({127, 0, 0, 1})],
+        erldns_dhcp_package:get_option(router_address, Offer)
+    ),
+    Ack = relayed(Config, request(?VM_MAC, {127, 0, 0, 50}, {127, 0, 0, 1}), ?RELAY),
+    ?assertEqual(ack, Ack#dhcp_package.message_type),
+    %% An unknown client is served from that subnet's pool, not from the LAN's.
+    Pooled = relayed(Config, discover(?UNKNOWN_MAC), ?RELAY),
+    ?assertMatch({127, 0, 0, N} when N >= 100 andalso N =< 199, yiaddr(Pooled)),
+    %% A relay on a network nobody described is not ours to answer: the reply
+    %% would come back to this socket, and none does.
+    ?assertEqual(timeout, relayed(Config, discover(?UNKNOWN_MAC), {127, 1, 0, 1})).
+
 %% Helpers
 
 context() ->
@@ -246,10 +277,13 @@ discover(Mac) ->
     }.
 
 request(Mac, Ip) ->
+    request(Mac, Ip, ?SERVER_ID).
+
+request(Mac, Ip, ServerId) ->
     erldns_dhcp_package:set_options(
         [
             {requested_ip_address, erldns_dhcp_package:ip_to_int(Ip)},
-            {dhcp_server_identifier, erldns_dhcp_package:ip_to_int(?SERVER_ID)}
+            {dhcp_server_identifier, erldns_dhcp_package:ip_to_int(ServerId)}
         ],
         (discover(Mac))#dhcp_package{message_type = request}
     ).
@@ -265,6 +299,27 @@ exchange(_Config, Request) ->
         {ok, {_, _, Reply}} = gen_udp:recv(Socket, 0, 5000),
         {ok, Decoded} = erldns_dhcp_package:decode(Reply),
         Decoded
+    after
+        gen_udp:close(Socket)
+    end.
+
+%% Send as a relay agent would: from port 67, with the relay's own address in
+%% giaddr, and read the reply that comes back to that address.
+relayed(_Config, Request, GiAddr) ->
+    {ok, Socket} = gen_udp:open(67, [
+        binary, inet, {ip, GiAddr}, {reuseaddr, true}, {active, false}
+    ]),
+    try
+        Relayed = Request#dhcp_package{giaddr = erldns_dhcp_package:ip_to_int(GiAddr)},
+        Packet = erldns_dhcp_package:encode(Relayed),
+        ok = gen_udp:send(Socket, {127, 0, 0, 1}, 67, Packet),
+        case gen_udp:recv(Socket, 0, 1500) of
+            {ok, {_, _, Reply}} ->
+                {ok, Decoded} = erldns_dhcp_package:decode(Reply),
+                Decoded;
+            {error, timeout} ->
+                timeout
+        end
     after
         gen_udp:close(Socket)
     end.
@@ -294,7 +349,18 @@ lan_file(Config) ->
         {nas, "192.168.1.10", "52:54:00:aa:bb:02"},
         {printer, "192.168.1.20", "52:54:00:aa:bb:03"}
     ],
-    Contents = io_lib:format("{defaults, ~p}.~n{hosts, ~p}.~n", [Defaults, Hosts]),
+    %% A second network, served through a relay agent on 127.0.0.2.
+    Relayed =
+        {subnet, vms, [
+            {domain, "vm.lan"},
+            {network, "127.0.0.0/24"},
+            {router, "127.0.0.1"},
+            {dns, ["127.0.0.1"]},
+            {ns, ["gw.home.lan."]},
+            {hosts, [{vm1, "127.0.0.50", "52:54:00:cc:dd:01"}]},
+            {dhcp, [{pool, {"127.0.0.100", "127.0.0.199"}}]}
+        ]},
+    Contents = io_lib:format("{defaults, ~p}.~n{hosts, ~p}.~n~p.~n", [Defaults, Hosts, Relayed]),
     ok = file:write_file(File, unicode:characters_to_binary(Contents)),
     File.
 

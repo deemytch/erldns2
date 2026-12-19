@@ -23,15 +23,18 @@ start_link() ->
 -spec init(noargs) -> {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
 init(noargs) ->
     SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
-    {ok, {SupFlags, children(erldns_lan:config())}}.
+    {ok, {SupFlags, children(erldns_lan:subnets())}}.
 
-children(#{dhcp := #{enabled := true}}) ->
-    [
-        #{
-            id => erldns_dhcp_server,
-            start => {erldns_dhcp_server, start_link, []},
-            type => worker
-        }
-    ];
-children(_) ->
-    [].
+children(Subnets) ->
+    case [S || #{dhcp := #{enabled := true}} = S <- Subnets] of
+        [] ->
+            [];
+        [_ | _] ->
+            [
+                #{
+                    id => erldns_dhcp_server,
+                    start => {erldns_dhcp_server, start_link, []},
+                    type => worker
+                }
+            ]
+    end.
